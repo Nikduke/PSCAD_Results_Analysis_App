@@ -47,6 +47,7 @@ def _lazy_plotter_session(
     log=None,
     check_cancel=None,
     catalog_context=None,
+    pni_case_mode: bool = False,
 ):
     """Return the current plotter context without constructing render objects.
 
@@ -63,6 +64,7 @@ def _lazy_plotter_session(
         project_root,
         log,
         check_cancel,
+        pni_case_mode=pni_case_mode,
     )
     limits = LimitService().load_effective_limits(context_data.context)
     renderer = SimpleNamespace(run_index=context_data.run_index)

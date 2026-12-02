@@ -13,6 +13,7 @@ from pscad_plotter_app_v3.models import (
     ProjectMode,
 )
 from pscad_plotter_app_v3.services.project_conventions import (
+    case_run_from_inf_path,
     parse_case_run_from_stem,
     parse_manual_run_from_stem,
     safe_float,
@@ -23,7 +24,12 @@ class ProjectDiscoveryService:
 
     SEARCH_UP_DEPTH = 2
 
-    def discover(self, root_dir: str | Path) -> ProjectContext:
+    def discover(
+        self,
+        root_dir: str | Path,
+        *,
+        pni_case_mode: bool = False,
+    ) -> ProjectContext:
         root = self.resolve_project_root(root_dir)
         results_dir = root / "Results"
         case_folder_dir = root / "Case_folder"
@@ -56,6 +62,7 @@ class ProjectDiscoveryService:
             project_file=project_file,
             project_files=project_files,
             project_mode=project_mode,
+            pni_case_mode=bool(pni_case_mode),
         )
 
     def resolve_project_root(self, root_dir: str | Path) -> Path:
@@ -172,14 +179,37 @@ class ProjectDiscoveryService:
 class RunAvailabilityService:
     """Build run indexes from .inf files and validate case/run availability."""
 
-    def build_index(self, context: ProjectContext) -> dict[str, dict[int, Path]]:
-        index: dict[str, dict[int, Path]] = {}
+    def build_index(
+        self,
+        context: ProjectContext,
+    ) -> dict[str, dict[int, Path | tuple[Path, ...]]]:
+        index: dict[str, dict[int, Path | tuple[Path, ...]]] = {}
         if context.project_mode is ProjectMode.STUDY:
             if not context.case_folder_dir.exists():
                 return index
             inf_paths = context.inf_paths_by_dir.get(context.case_folder_dir)
             if inf_paths is None:
                 inf_paths = ProjectDiscoveryService._iter_inf_paths(context.case_folder_dir)
+            if context.pni_case_mode:
+                pni_index: dict[str, dict[int, list[Path]]] = {}
+                for inf_path in inf_paths:
+                    try:
+                        case_name, run_number = case_run_from_inf_path(
+                            inf_path,
+                            pni_case_mode=True,
+                        )
+                    except ValueError:
+                        continue
+                    pni_index.setdefault(case_name, {}).setdefault(
+                        run_number, []
+                    ).append(inf_path)
+                return {
+                    case: {
+                        run: tuple(sorted(paths))
+                        for run, paths in sorted(runs.items())
+                    }
+                    for case, runs in sorted(pni_index.items())
+                }
             for inf_path in inf_paths:
                 parsed = parse_case_run_from_stem(inf_path.stem)
                 if not parsed:
@@ -523,7 +553,7 @@ class ResultsCatalogService:
     def build_base_catalog(
         self,
         context: ProjectContext,
-        run_index: dict[str, dict[int, Path]],
+        run_index: dict[str, dict[int, Path | tuple[Path, ...]]],
         cache: CatalogCache | None = None,
     ) -> ProjectCatalog:
         catalog = ProjectCatalog()
@@ -588,7 +618,11 @@ class ResultsCatalogService:
                 row[pu_column] = row[kv_column] / reference if reference else None
         return row
 
-    def _build_mm_elements(self, rows: list[dict[str, object]], run_index: dict[str, dict[int, Path]]) -> list[MMElementRecord]:
+    def _build_mm_elements(
+        self,
+        rows: list[dict[str, object]],
+        run_index: dict[str, dict[int, Path | tuple[Path, ...]]],
+    ) -> list[MMElementRecord]:
         if not rows:
             return []
 

@@ -17,7 +17,13 @@ from matplotlib.gridspec import GridSpec
 from results_analysis_app import real_rms
 from pscad_plotter_app_v3.models import DEFAULT_TOV_WINDOW_S, PlotJob, PlotMode
 from pscad_plotter_app_v3.services.plot_naming import time_range_filename_token
-from pscad_plotter_app_v3.services.project_conventions import find_stat_file, parse_stat_rows
+from pscad_plotter_app_v3.services.project_conventions import (
+    find_stat_file,
+    find_stat_files,
+    parse_stat_rows,
+    pni_case_name_from_path,
+    resolve_inf_path_for_group,
+)
 from pscad_plotter_app_v3.services.waveform_io import (
     InfDescriptor,
     WaveformFrame,
@@ -75,14 +81,20 @@ class MatplotlibRenderer:
 
     def __init__(
         self,
-        run_index: dict[str, dict[int, Path]],
+        run_index: dict[str, dict[int, Path | tuple[Path, ...]]],
         check_cancel: Callable[[], None] | None = None,
+        pni_case_mode: bool = False,
     ) -> None:
         self.run_index = run_index
         self._check_cancel = check_cancel
+        self.pni_case_mode = bool(pni_case_mode)
         self._inf_cache: OrderedDict[Path, list[InfDescriptor]] = OrderedDict()
         self._stat_file_cache: OrderedDict[Path, Path | None] = OrderedDict()
         self._event_info_cache: OrderedDict[Path, dict[int, dict[str, object]]] = OrderedDict()
+        self._pni_stat_files_cache: OrderedDict[Path, tuple[Path, ...]] = OrderedDict()
+        self._pni_event_info_cache: OrderedDict[
+            tuple[Path, ...], dict[int, dict[str, object]]
+        ] = OrderedDict()
         self._out_file_cache: OrderedDict[Path, _OutFileColumns] = OrderedDict()
         self._out_cache_bytes = 0
         self._group_frame_cache: OrderedDict[tuple[Path, str, str], WaveformFrame] = OrderedDict()
@@ -91,9 +103,21 @@ class MatplotlibRenderer:
     def render(self, job: PlotJob) -> Path:
         if job.mode is not PlotMode.MM:
             raise ValueError(f"Unsupported plot mode: {job.mode.value}")
-        inf_path = self._resolve_inf_path(job.case_name, job.run_number)
-        stat_path = self._find_stat_file(inf_path.parent)
-        event_info = self._load_event_info(stat_path, job.run_number) if stat_path is not None else None
+        inf_path = self._resolve_inf_path(
+            job.case_name,
+            job.run_number,
+            job.group_label,
+        )
+        if self.pni_case_mode:
+            stat_paths = self._find_pni_stat_files(inf_path)
+            event_info = self._load_pni_event_info(stat_paths, job.run_number)
+        else:
+            stat_path = self._find_stat_file(inf_path.parent)
+            event_info = (
+                self._load_event_info(stat_path, job.run_number)
+                if stat_path is not None
+                else None
+            )
         descriptors = self._load_inf_descriptors(inf_path)
         output_dir = Path(job.output_dir)
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -112,8 +136,13 @@ class MatplotlibRenderer:
             output_dir,
             finder=job.trace_type or "LGp",
         )
-    def resolve_inf_path(self, case_name: str, run_number: int) -> Path:
-        return self._resolve_inf_path(case_name, run_number)
+    def resolve_inf_path(
+        self,
+        case_name: str,
+        run_number: int,
+        group_label: str | None = None,
+    ) -> Path:
+        return self._resolve_inf_path(case_name, run_number, group_label)
 
     def load_inf_descriptors(self, inf_path: Path) -> list[InfDescriptor]:
         return self._load_inf_descriptors(inf_path)
@@ -135,11 +164,25 @@ class MatplotlibRenderer:
             idx_df=idx_map[finder],
         )
 
-    def _resolve_inf_path(self, case_name: str, run_number: int) -> Path:
+    def _resolve_inf_path(
+        self,
+        case_name: str,
+        run_number: int,
+        group_label: str | None = None,
+    ) -> Path:
         try:
-            return self.run_index[case_name][run_number]
+            source = self.run_index[case_name][run_number]
         except KeyError as exc:
             raise FileNotFoundError(f"Missing .inf file for case '{case_name}' run {run_number}") from exc
+        if group_label is None:
+            if isinstance(source, Path):
+                return source
+            if len(source) == 1:
+                return source[0]
+            raise ValueError(
+                f"A MM group is required to resolve PNI case '{case_name}' run {run_number}"
+            )
+        return resolve_inf_path_for_group(source, group_label)
 
     def _render_mm_combined(self, job: PlotJob, inf_path: Path, desc_df: list[InfDescriptor], event_info: dict[str, object] | None, output_dir: Path) -> Path:
         idx_map = self._filter_signals(desc_df, job.group_label)
@@ -363,6 +406,73 @@ class MatplotlibRenderer:
             self.MAX_STAT_FILE_CACHE,
         )
         return stat_path
+
+    def _find_pni_stat_files(self, inf_path: Path) -> tuple[Path, ...]:
+        logical_case = pni_case_name_from_path(inf_path)
+        if logical_case is None:
+            stat_path = self._find_stat_file(inf_path.parent)
+            return (stat_path,) if stat_path is not None else ()
+
+        case_dir = inf_path.parents[1]
+        if case_dir.name.casefold() != logical_case.casefold():
+            return ()
+        if case_dir in self._pni_stat_files_cache:
+            self._pni_stat_files_cache.move_to_end(case_dir)
+            return self._pni_stat_files_cache[case_dir]
+
+        stat_paths = tuple(
+            sorted(
+                stat_path
+                for subsystem_dir in case_dir.iterdir()
+                if subsystem_dir.is_dir()
+                for stat_path in find_stat_files(subsystem_dir)
+            )
+        )
+        self._remember_cache_item(
+            self._pni_stat_files_cache,
+            case_dir,
+            stat_paths,
+            self.MAX_STAT_FILE_CACHE,
+        )
+        return stat_paths
+
+    def _load_pni_event_info(
+        self,
+        stat_paths: tuple[Path, ...],
+        run_number: int,
+    ) -> dict[str, object] | None:
+        if not stat_paths:
+            return None
+        if stat_paths in self._pni_event_info_cache:
+            self._pni_event_info_cache.move_to_end(stat_paths)
+            return self._pni_event_info_cache[stat_paths].get(int(run_number))
+
+        event_info_by_run: dict[int, dict[str, object]] = {}
+        for stat_path in stat_paths:
+            for parsed_row in parse_stat_rows(stat_path):
+                run = int(parsed_row["run_number"])
+                row = dict(parsed_row)
+                missing_fault = bool(row.get("fault_metadata_missing"))
+                if missing_fault:
+                    row["fault_raw"] = "0"
+                    row["fault_label"] = "No fault"
+                current = event_info_by_run.get(run)
+                if current is None:
+                    event_info_by_run[run] = row
+                elif current.get("fault_metadata_missing") and not missing_fault:
+                    current = dict(current)
+                    current["fault_raw"] = row["fault_raw"]
+                    current["fault_label"] = row["fault_label"]
+                    current["fault_metadata_missing"] = False
+                    event_info_by_run[run] = current
+
+        self._remember_cache_item(
+            self._pni_event_info_cache,
+            stat_paths,
+            event_info_by_run,
+            self.MAX_EVENT_INFO_CACHE,
+        )
+        return event_info_by_run.get(int(run_number))
 
     def _load_standardized_group_frame(
         self,

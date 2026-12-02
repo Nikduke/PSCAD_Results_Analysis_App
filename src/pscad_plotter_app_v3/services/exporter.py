@@ -20,7 +20,11 @@ class ExcelExporter:
         self.renderer = renderer
 
     def export(self, job: PlotJob) -> Path:
-        inf_path = self.renderer.resolve_inf_path(job.case_name, job.run_number)
+        inf_path = self.renderer.resolve_inf_path(
+            job.case_name,
+            job.run_number,
+            job.group_label,
+        )
         descriptors = self.renderer.load_inf_descriptors(inf_path)
         output_dir = Path(job.output_dir) / "Excel"
         output_dir.mkdir(parents=True, exist_ok=True)

@@ -23,10 +23,12 @@ App context:
   for source PSCAD `.out` data.
 - `graphify-out/` is the generated local repository graph. If it exists, use
   Graphify `query`, `path`, and `explain` as the primary architecture/navigation
-  layer before opening source files. Rebuild it after source changes with
-  `..\.conda\pscad-results-analysis\Scripts\graphify.exe . --update --code-only`
-  followed by `graphify.exe cluster-only .`; verify inferred edges against
-  source/tests before changing behavior.
+  layer before opening source files. For code-only changes, refresh it with
+  `..\.conda\pscad-results-analysis\Scripts\graphify.exe update .`, then run
+  `graphify.exe cluster-only .`. When documentation changes, use the Graphify
+  skill's incremental `--update` procedure so semantic document nodes are
+  refreshed too. Verify inferred edges against source/tests before changing
+  behavior.
 
 Rules:
 
@@ -84,10 +86,10 @@ Current output contract:
   `.state/envelope_data.sqlite3`; controlled by the project-specific
   **Cache analyzed run data** setting, enabled by default.
 
-Current invalidation versions are project scan 8, project analysis 1,
-envelope run-data cache 1, envelope manifest 3, RMS result selection 5,
+Current invalidation versions are project scan 9, project analysis 1,
+envelope run-data cache 2, envelope manifest 3, RMS result selection 5,
 Sustained result 19, Sustained summary workbook 4, plot batch 4, report
-manifest 2, RMS report layout 3, Sustained report layout 3, and embedded
+manifest 2, RMS report layout 3, Sustained report layout 4, and embedded
 plotter SQLite/MM caches 3/3.
 Obsolete or incomplete artifacts must be rebuilt rather than treated as a
 valid empty result.

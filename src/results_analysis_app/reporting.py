@@ -28,8 +28,16 @@ from results_analysis_app.common import (
 from results_analysis_app.envelope_rows import nearest_rows, row_value
 from results_analysis_app.excel import EXCEL_AUTOMATION_ERRORS, excel_app
 from results_analysis_app.models import ScopeEntry
-from results_analysis_app.project_config import DEFAULT_EVENT_TIMES, load_project_frequency
-from pscad_plotter_app_v3.services.project_conventions import KNOWN_FAULT_LABELS
+from results_analysis_app.project_config import (
+    DEFAULT_EVENT_TIMES,
+    load_project_frequency,
+    load_voltage_configs,
+)
+from pscad_plotter_app_v3.services.project_conventions import (
+    FAULT_CODE_LABELS,
+    KNOWN_FAULT_LABELS,
+    normalize_fault_label,
+)
 
 
 IMAGE_WIDTH_CM = 15.92
@@ -47,7 +55,7 @@ JPEG_SIGNATURE = b"\xff\xd8"
 WORD_2012_NAMESPACE = "http://schemas.microsoft.com/office/word/2012/wordml"
 WORD_2016_CID_NAMESPACE = "http://schemas.microsoft.com/office/word/2016/wordml/cid"
 REPORT_MANIFEST_VERSION = 2
-SUSTAINED_REPORT_LAYOUT_VERSION = 3
+SUSTAINED_REPORT_LAYOUT_VERSION = 4
 RMS_REPORT_LAYOUT_VERSION = 3
 LEGACY_REPORT_MANIFEST_FILENAME = ".report_manifest.json"
 
@@ -549,13 +557,16 @@ def _add_centered_report_image(doc, image_path: Path) -> None:
 ENVELOPE_SUMMARY_SHEETS = {"SFO": "LLp", "TOV": "LLp", "SA": "LGp"}
 ENVELOPE_SUMMARY_RMS_EVENTS = {"TOV", "SA"}
 SA_TOV_DURATION_MS = 300
-PLOT_FAULT_LABEL_PATTERN = "|".join(
+_PLOT_FAULT_PATTERNS = [
     re.escape(label)
-    for label in sorted(
-        (label for label in KNOWN_FAULT_LABELS if label.casefold() != "no fault"),
-        key=len,
-        reverse=True,
-    )
+    for label in KNOWN_FAULT_LABELS
+    if label.casefold() != "no fault"
+]
+_PLOT_FAULT_PATTERNS.append(
+    rf"(?:{'|'.join(sorted(FAULT_CODE_LABELS, key=len, reverse=True))})(?:\.0+)?"
+)
+PLOT_FAULT_LABEL_PATTERN = "|".join(
+    sorted(_PLOT_FAULT_PATTERNS, key=len, reverse=True)
 )
 
 
@@ -683,6 +694,7 @@ def _report_manifest_payload(
     image_cache: dict[Path, list[Path]],
     sustained_cache_valid: bool | None = None,
     rms_settings: Mapping[str, Any] | None = None,
+    bus_prefix: str | None = None,
 ) -> dict[str, Any]:
     source_paths: set[Path] = set()
 
@@ -700,7 +712,14 @@ def _report_manifest_payload(
         add(project_root / "Results" / "MM results.csv")
 
     for event in selected_events:
-        for image in _find_event_images(project_root, scope, event, voltage, image_cache):
+        for image in _find_event_images(
+            project_root,
+            scope,
+            event,
+            voltage,
+            image_cache,
+            bus_prefix,
+        ):
             add(image)
 
     for check in parsed_resonance.effective_enabled_checks:
@@ -712,6 +731,7 @@ def _report_manifest_payload(
                 voltage_type,
                 voltage,
                 image_cache,
+                bus_prefix,
             ):
                 add(image)
 
@@ -723,6 +743,7 @@ def _report_manifest_payload(
                 quantity,
                 voltage,
                 image_cache,
+                bus_prefix,
             ):
                 add(image)
 
@@ -771,6 +792,8 @@ def _report_manifest_payload(
             key=lambda item: str(item["path"]).casefold(),
         ),
     }
+    if bus_prefix and bus_prefix.casefold() != f"MM_{voltage}".casefold():
+        payload["bus_prefix"] = bus_prefix
     if parsed_rms["enabled"]:
         payload["rms_result_version"] = rms_analysis.RMS_RESULT_VERSION
         payload["rms_report_layout_version"] = RMS_REPORT_LAYOUT_VERSION
@@ -897,9 +920,10 @@ def _find_event_images(
     event: str,
     voltage: str,
     image_cache: dict[Path, list[Path]] | None = None,
+    bus_prefix: str | None = None,
 ) -> list[Path]:
     event_dir = project_root / "Plots" / "Generated" / scope.folder / event
-    return _find_voltage_images(event_dir, voltage, image_cache)
+    return _find_voltage_images(event_dir, voltage, image_cache, bus_prefix)
 
 
 def _find_resonance_images(
@@ -909,10 +933,11 @@ def _find_resonance_images(
     voltage_type: str,
     voltage: str,
     image_cache: dict[Path, list[Path]] | None = None,
+    bus_prefix: str | None = None,
 ) -> list[Path]:
     folder, type_folder = resonance_checks.report_folder(check, voltage_type)
     event_dir = project_root / "Plots" / "Generated" / scope.folder / folder / type_folder
-    return _find_voltage_images(event_dir, voltage, image_cache)
+    return _find_voltage_images(event_dir, voltage, image_cache, bus_prefix)
 
 
 def _find_rms_images(
@@ -921,22 +946,31 @@ def _find_rms_images(
     quantity: str,
     voltage: str,
     image_cache: dict[Path, list[Path]] | None = None,
+    bus_prefix: str | None = None,
 ) -> list[Path]:
     event_dir = rms_analysis.rms_output_dir(project_root, scope.folder, quantity)
-    return _find_voltage_images(event_dir, voltage, image_cache)
+    return _find_voltage_images(event_dir, voltage, image_cache, bus_prefix)
 
 
 def _find_voltage_images(
     event_dir: Path,
     voltage: str,
     image_cache: dict[Path, list[Path]] | None = None,
+    bus_prefix: str | None = None,
 ) -> list[Path]:
     if not event_dir.is_dir():
         return []
-    voltage_patterns = (
+    voltage_patterns = [
         re.compile(rf"MM_{re.escape(voltage)}(?:_|\.|\b)", re.IGNORECASE),
         re.compile(rf"(?:^|[_ -]){re.escape(voltage)}(?:[_ -]?kV|[_ .-])", re.IGNORECASE),
-    )
+    ]
+    if bus_prefix:
+        voltage_patterns.append(
+            re.compile(
+                rf"{re.escape(bus_prefix)}(?:_|\.|\b)",
+                re.IGNORECASE,
+            )
+        )
     if image_cache is None:
         image_paths = [
             path
@@ -1535,26 +1569,47 @@ def _add_sustained_sdpf_section(
             check_cancel,
             table_registry,
         )
+    _add_sustained_heatmap_report_content(
+        doc,
+        voltage,
+        heatmap_groups,
+        figure_registry,
+        check_cancel,
+        heatmap_settings_by_name,
+        heading_level=3,
+    )
+
+
+def _add_sustained_heatmap_report_content(
+    doc,
+    voltage: str,
+    heatmap_groups: Iterable[tuple[str, Iterable[Path]]],
+    figure_registry: _FigureRegistry,
+    check_cancel: CancelFn | None,
+    heatmap_settings_by_name: Mapping[str, sustained_sdpf_heatmap.HeatmapSettings] | None,
+    heading_level: int,
+) -> int:
     groups = [
         (str(name), [path for path in paths if _is_report_image(path)])
         for name, paths in heatmap_groups
     ]
     groups = [(name, paths) for name, paths in groups if paths]
     if not groups:
-        return
-    _add_report_heading(doc, "Incidence heatmaps", level=3)
+        return 0
+    _add_report_heading(doc, "Incidence heatmaps", level=heading_level)
     doc.add_paragraph(
         "Top: actual SDPF incidence; bottom: inclusive SDPF/1.15 safety-margin incidence, "
         "counted per eligible Run × MM cell.",
         style="Body Text",
     )
+    count = 0
     for set_name, paths in groups:
         heatmap_settings = (heatmap_settings_by_name or {}).get(set_name)
         report_set_name = (
             sustained_sdpf_heatmap.display_heatmap_set_name(set_name, heatmap_settings)
             or "Heatmap"
         )
-        _add_report_heading(doc, report_set_name, level=4)
+        _add_report_heading(doc, report_set_name, level=heading_level + 1)
         for heatmap_path in paths:
             _cancel(check_cancel)
             reference = figure_registry.allocate()
@@ -1567,6 +1622,8 @@ def _add_sustained_sdpf_section(
             if panel_heading:
                 caption += f", {panel_heading}"
             figure_registry.add_caption(doc, reference, f"{caption} at {voltage} kV")
+            count += 1
+    return count
 
 
 def _analysis_figure_caption(label: str, voltage_type: str, voltage: str) -> str:
@@ -1591,7 +1648,9 @@ def _plot_heading_from_image_path(path: Path) -> str:
         ]
         fault = match.group("fault")
         if fault:
-            parts.append(f"Fault: {fault}")
+            fault_label = normalize_fault_label(fault)
+            if fault_label.casefold() not in {"no fault", "none"}:
+                parts.append(f"Fault: {fault_label}")
         trace = match.group("trace")
         if trace:
             parts.append(f"Trace: {trace.replace('_', ' & ') if trace == 'LGp_LLp' else trace}")
@@ -1648,6 +1707,7 @@ def _add_rms_report_content(
     figure_registry: _FigureRegistry,
     check_cancel: CancelFn | None = None,
     selections_by_key: Mapping[tuple[str, str, str], rms_analysis.RMSSelection] | None = None,
+    bus_prefix: str | None = None,
 ) -> int:
     grouped: dict[str, list[Path]] = {}
     for quantity in rms_analysis.RMS_QUANTITIES:
@@ -1655,7 +1715,14 @@ def _add_rms_report_content(
             continue
         images = [
             image
-            for image in _find_rms_images(project_root, scope, quantity, voltage, image_cache)
+            for image in _find_rms_images(
+                project_root,
+                scope,
+                quantity,
+                voltage,
+                image_cache,
+                bus_prefix,
+            )
             if _is_report_image(image)
         ]
         if images:
@@ -1960,6 +2027,7 @@ def _add_sustained_report_content(
     heatmap_settings_value: Any,
     render_heatmaps: bool,
     ranking_settings: sustained_sdpf.SustainedSDPFRankingSettings,
+    bus_prefix: str | None = None,
 ) -> int:
     """Add Sustained SDPF figures for one report voltage."""
     _cancel(check_cancel)
@@ -1992,6 +2060,13 @@ def _add_sustained_report_content(
             None,
         ),
     )
+    heatmap_settings = sustained_sdpf_heatmap.heatmap_sets_from_mapping(
+        heatmap_settings_value
+    )
+    heatmap_enabled = any(item.settings.enabled for item in heatmap_settings)
+    heatmap_settings_by_name = {
+        item.name: item.settings for item in heatmap_settings
+    }
     if sustained_result is None:
         if result_validation is not None and not result_validation.valid:
             if sustained_cache_validation is None or sustained_cache_validation.valid:
@@ -2000,10 +2075,36 @@ def _add_sustained_report_content(
                     f"Sustained SDPF report result skipped for {voltage} kV: "
                     f"{result_validation.reason}.",
                 )
-            sustained_sdpf_heatmap.clear_heatmaps(root, scope.folder)
-        elif render_heatmaps:
-            sustained_sdpf_heatmap.clear_heatmaps(root, scope.folder)
-        return 0
+            return 0
+        if not heatmap_enabled:
+            return 0
+        heatmap_groups = sustained_sdpf_heatmap.heatmap_paths_for_sets(
+            root,
+            scope.folder,
+            voltage,
+            heatmap_settings,
+        )
+        if not any(
+            _is_report_image(path)
+            for _name, paths in heatmap_groups
+            for path in paths
+        ):
+            return 0
+        _add_report_heading(doc, "Sustained SDPF", level=2)
+        doc.add_paragraph(
+            "No representative Sustained SDPF waveform is selected for this voltage. "
+            "The incidence heatmaps summarize the configured Run × MM populations.",
+            style="Body Text",
+        )
+        return _add_sustained_heatmap_report_content(
+            doc,
+            voltage,
+            heatmap_groups,
+            figure_registry,
+            check_cancel,
+            heatmap_settings_by_name,
+            heading_level=3,
+        )
 
     sustained_images = _find_event_images(
         root,
@@ -2011,6 +2112,7 @@ def _add_sustained_report_content(
         sustained_sdpf.SUSTAINED_SDPF,
         voltage,
         image_cache,
+        bus_prefix,
     )
     image_paths_by_population = {
         population: {
@@ -2020,10 +2122,6 @@ def _add_sustained_report_content(
         for population, selections in sustained_results.items()
     }
     heatmap_groups: list[tuple[str, list[Path]]] = []
-    heatmap_settings = sustained_sdpf_heatmap.heatmap_sets_from_mapping(
-        heatmap_settings_value
-    )
-    heatmap_enabled = any(item.settings.enabled for item in heatmap_settings)
     if heatmap_enabled and render_heatmaps:
         heatmap_groups = sustained_sdpf_heatmap.generate_heatmap_sets(
             root,
@@ -2043,8 +2141,6 @@ def _add_sustained_report_content(
             voltage,
             heatmap_settings,
         )
-    else:
-        sustained_sdpf_heatmap.clear_heatmaps(root, scope.folder)
 
     cumulative_image = next(
         (
@@ -2066,9 +2162,7 @@ def _add_sustained_report_content(
         figure_registry,
         check_cancel,
         heatmap_groups=heatmap_groups,
-        heatmap_settings_by_name={
-            item.name: item.settings for item in heatmap_settings
-        },
+        heatmap_settings_by_name=heatmap_settings_by_name,
         selection_results_by_population=sustained_results,
         image_paths_by_population=image_paths_by_population,
         ranking_settings=ranking_settings,
@@ -2103,6 +2197,8 @@ def build_reports_from_existing_plots(
     resonance_settings_by_project: Mapping[str, Mapping[str, Any]] | None = None,
     sustained_sdpf_settings_by_project: Mapping[str, Mapping[str, Any]] | None = None,
     rms_catalog_context_by_project: Mapping[str, Any] | None = None,
+    pni_case_mode_enabled_by_project: Mapping[str, bool] | None = None,
+    project_timing_by_project: Mapping[str, Mapping[str, Any]] | None = None,
     rms_selections_by_project: Mapping[
         str, Iterable[rms_analysis.RMSSelection]
     ] | None = None,
@@ -2149,6 +2245,7 @@ def build_reports_from_existing_plots(
         for project_root in project_roots:
             _cancel(check_cancel)
             root = Path(project_root).resolve()
+            voltage_configs = load_voltage_configs(root, um_overrides={})
             parsed_resonance = resonance_checks.ResonanceSettings.from_mapping(
                 (resonance_settings_by_project or {}).get(str(root), resonance_settings)
             )
@@ -2184,13 +2281,23 @@ def build_reports_from_existing_plots(
                             root,
                             log,
                             check_cancel,
+                            pni_case_mode=bool(
+                                (pni_case_mode_enabled_by_project or {}).get(
+                                    str(root), False
+                                )
+                            ),
                         )
                     provided_selections = rms_analysis.select_rms_rows_from_catalog(
                         catalog_context.catalog,
                         parsed_rms,
                         selected_voltages,
                         run_index=catalog_context.run_index,
-                        frequency_hz=load_project_frequency(root),
+                        frequency_hz=(
+                            (project_timing_by_project or {}).get(str(root), {}).get(
+                                "frequency"
+                            )
+                            or load_project_frequency(root)
+                        ),
                         check_cancel=check_cancel,
                         log=log,
                     )
@@ -2207,8 +2314,6 @@ def build_reports_from_existing_plots(
                 report_dir = root / "Reports" / scope.folder
                 report_dir.mkdir(parents=True, exist_ok=True)
                 manifest_entries = _load_report_manifest_entries(root, report_dir)
-                if not parsed_sustained.enabled:
-                    sustained_sdpf_heatmap.clear_heatmaps(root, scope.folder)
                 project_payloads = (sustained_payloads_by_project_scope or {}).get(str(root), {})
                 sustained_payload = (
                     project_payloads.get(scope.folder)
@@ -2258,6 +2363,12 @@ def build_reports_from_existing_plots(
                 for voltage in selected_voltages:
                     _cancel(check_cancel)
                     _log(log, f"Building report: {root.name} | {scope.folder} | {voltage} kV")
+                    voltage_config = voltage_configs.get(str(voltage))
+                    bus_prefix = (
+                        voltage_config.bus_prefix
+                        if voltage_config is not None
+                        else None
+                    )
                     report_payload = _report_manifest_payload(
                         root,
                         scope,
@@ -2277,6 +2388,7 @@ def build_reports_from_existing_plots(
                             else None
                         ),
                         rms_settings=parsed_rms,
+                        bus_prefix=bus_prefix,
                     )
                     report_signature = _report_signature(report_payload)
                     output_path = report_dir / f"Voltage_{voltage}_kV.docx"
@@ -2407,7 +2519,14 @@ def build_reports_from_existing_plots(
 
                     for event in selected_events:
                         _cancel(check_cancel)
-                        images = _find_event_images(root, scope, event, voltage, image_cache)
+                        images = _find_event_images(
+                            root,
+                            scope,
+                            event,
+                            voltage,
+                            image_cache,
+                            bus_prefix,
+                        )
                         if not images:
                             continue
                         _add_report_heading(
@@ -2445,6 +2564,7 @@ def build_reports_from_existing_plots(
                             figure_registry,
                             check_cancel,
                             rms_selections_by_key,
+                            bus_prefix,
                         )
 
                     if parsed_sustained.enabled:
@@ -2464,13 +2584,22 @@ def build_reports_from_existing_plots(
                             (sustained_sdpf_heatmap_settings_by_project or {}).get(str(root)),
                             render_heatmaps,
                             parsed_sustained_ranking,
+                            bus_prefix,
                         )
 
                     for check in parsed_resonance.effective_enabled_checks:
                         _cancel(check_cancel)
                         for voltage_type in resonance_checks.VOLTAGE_TYPES:
                             _cancel(check_cancel)
-                            images = _find_resonance_images(root, scope, check, voltage_type, voltage, image_cache)
+                            images = _find_resonance_images(
+                                root,
+                                scope,
+                                check,
+                                voltage_type,
+                                voltage,
+                                image_cache,
+                                bus_prefix,
+                            )
                             if not images:
                                 continue
                             label = resonance_checks.CHECK_DEFINITIONS[check]["label"]

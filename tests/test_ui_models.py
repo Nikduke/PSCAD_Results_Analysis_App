@@ -14,7 +14,13 @@ def test_session_event_times_round_trip() -> None:
     from results_analysis_app.models import AppSession
 
     session = AppSession.default()
+    missing_values_session = AppSession.from_dict({})
+    assert session.event_times["TOV"] == 0.02
+    assert session.sustained_sdpf_duration_ms == 20.0
+    assert missing_values_session.event_times["TOV"] == 0.02
+    assert missing_values_session.sustained_sdpf_duration_ms == 20.0
     assert session.envelope_chart_move_labels is True
+    session.event_times["TOV"] = 0.03
     session.event_times["SFO"] = 0.005
     session.envelope_workers = 32
     session.envelope_workers_auto = False
@@ -22,6 +28,9 @@ def test_session_event_times_round_trip() -> None:
     session.envelope_time_end = 0.5
     session.envelope_time_end_auto = False
     session.envelope_fallback_frequency = 60.0
+    session.envelope_project_frequency_auto_by_project = {r"C:\Project": False}
+    session.envelope_project_frequency_overrides_by_project = {r"C:\Project": 55.0}
+    session.envelope_dashboard_csv_enabled_by_project = {r"C:\Project": True}
     session.excel_waveform_exports_enabled = False
     session.envelope_chart_top_left_cell = "J2"
     session.envelope_chart_width = 800.0
@@ -125,6 +134,9 @@ def test_session_event_times_round_trip() -> None:
     assert loaded.envelope_time_end == 0.5
     assert loaded.envelope_time_end_auto is False
     assert loaded.envelope_fallback_frequency == 60.0
+    assert loaded.envelope_project_frequency_auto_by_project == {project: False}
+    assert loaded.envelope_project_frequency_overrides_by_project == {project: 55.0}
+    assert loaded.envelope_dashboard_csv_enabled_by_project == {project: True}
     assert loaded.excel_waveform_exports_enabled is False
     assert loaded.envelope_chart_x_max_overrides_by_project == {project: 1.0}
     assert loaded.envelope_chart_x_major_overrides_by_project == {project: 0.1}
@@ -336,7 +348,7 @@ def test_session_default_envelope_workers_use_automatic_selection() -> None:
 
 
 def test_top_bar_uses_envelope_and_sdpf_labels_with_dividers(monkeypatch) -> None:
-    from PySide6 import QtCore, QtWidgets
+    from PySide6 import QtCore, QtTest, QtWidgets
 
     from results_analysis_app import storage
     from results_analysis_app.main_window import MainWindow
@@ -402,6 +414,49 @@ def test_top_bar_uses_envelope_and_sdpf_labels_with_dividers(monkeypatch) -> Non
         assert not window.rms_checkbox.isEnabled()
         assert not window.rms_button.isEnabled()
 
+        window._set_voltage_options(["66", "161", "230"], ["66", "161", "230"])
+        window.show()
+        app.processEvents()
+        window.voltage_button.showMenu()
+        app.processEvents()
+        QtTest.QTest.mouseClick(
+            window.voltage_checks["161"], QtCore.Qt.MouseButton.LeftButton
+        )
+        app.processEvents()
+        assert window.session.voltages == ["161"]
+        QtTest.QTest.mouseClick(
+            window.voltage_checks["230"],
+            QtCore.Qt.MouseButton.LeftButton,
+            QtCore.Qt.KeyboardModifier.ControlModifier,
+        )
+        app.processEvents()
+        assert window.session.voltages == ["161", "230"]
+        assert window.all_voltages_check.checkState() == QtCore.Qt.CheckState.PartiallyChecked
+        QtTest.QTest.mouseClick(
+            window.voltage_checks["161"],
+            QtCore.Qt.MouseButton.LeftButton,
+            QtCore.Qt.KeyboardModifier.ControlModifier,
+        )
+        app.processEvents()
+        assert window.session.voltages == ["230"]
+        QtTest.QTest.mouseClick(
+            window.voltage_checks["230"], QtCore.Qt.MouseButton.LeftButton
+        )
+        app.processEvents()
+        assert window.session.voltages == []
+        assert window.all_voltages_check.checkState() == QtCore.Qt.CheckState.Unchecked
+
+        QtTest.QTest.mouseClick(
+            window.all_voltages_check, QtCore.Qt.MouseButton.LeftButton
+        )
+        app.processEvents()
+        assert window.session.voltages == ["66", "161", "230"]
+        QtTest.QTest.mouseClick(
+            window.all_voltages_check, QtCore.Qt.MouseButton.LeftButton
+        )
+        app.processEvents()
+        assert window.session.voltages == []
+
         dividers = window.findChildren(QtWidgets.QFrame, "topBarDivider")
         assert len(dividers) == 2
         assert all(
@@ -413,10 +468,105 @@ def test_top_bar_uses_envelope_and_sdpf_labels_with_dividers(monkeypatch) -> Non
         app.processEvents()
 
 
+def test_saved_voltage_prefix_selection_migrates_to_workbook_un(monkeypatch, tmp_path) -> None:
+    from pathlib import Path
+
+    from PySide6 import QtWidgets
+
+    from results_analysis_app import storage
+    from results_analysis_app.main_window import MainWindow
+    from results_analysis_app.models import AppSession
+    from results_analysis_app.project_config import VoltageConfig
+    from results_analysis_app.scanner import ProjectScan
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    session = AppSession.default()
+    project_path = str((tmp_path / "PNI_Project").resolve())
+    session.add_project(project_path)
+    session.voltages = ["23", "38"]
+    monkeypatch.setattr(storage, "load_autosave", lambda: session)
+    monkeypatch.setattr(storage, "save_autosave", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(MainWindow, "refresh_project_scans", lambda *_args, **_kwargs: None)
+
+    window = MainWindow()
+    try:
+        window.project_scans[project_path] = ProjectScan(
+            path=Path(project_path),
+            exists=True,
+            available_voltages=["230", "380"],
+            voltage_configs={
+                "230": VoltageConfig("230", "MM_23", 245.0),
+                "380": VoltageConfig("380", "MM_38", 410.0),
+            },
+        )
+
+        window._update_voltage_options_from_scans()
+
+        assert list(window.voltage_checks) == ["230", "380"]
+        assert window.session.voltages == ["230", "380"]
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_high_voltage_include_override_prefix_alias_migrates_to_un(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    from pathlib import Path
+
+    from PySide6 import QtWidgets
+
+    from results_analysis_app import storage
+    from results_analysis_app.main_window import MainWindow
+    from results_analysis_app.models import AppSession
+    from results_analysis_app.project_config import VoltageConfig
+    from results_analysis_app.scanner import HighVoltageExclusion, ProjectScan
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    project_path = str((tmp_path / "PNI_Project").resolve())
+    session = AppSession.default()
+    session.add_project(project_path)
+    session.high_voltage_include_overrides_by_project = {
+        project_path: [("23", "C1", 1, "MM_23_WTT31")]
+    }
+    monkeypatch.setattr(storage, "load_autosave", lambda: session)
+    monkeypatch.setattr(storage, "save_autosave", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(MainWindow, "refresh_project_scans", lambda *_args, **_kwargs: None)
+
+    window = MainWindow()
+    try:
+        window.project_scans[project_path] = ProjectScan(
+            path=Path(project_path),
+            exists=True,
+            high_voltage_exclusions=[
+                HighVoltageExclusion(
+                    voltage="230",
+                    case="C1",
+                    run=1,
+                    bus="MM_23_WTT31",
+                    excluded=True,
+                )
+            ],
+            voltage_configs={
+                "230": VoltageConfig("230", "MM_23", 245.0),
+            },
+        )
+
+        window._reconcile_project_high_voltage_overrides([project_path])
+
+        assert session.high_voltage_include_overrides_by_project[project_path] == [
+            ("230", "C1", 1, "MM_23_WTT31")
+        ]
+    finally:
+        window.close()
+        app.processEvents()
+
+
 def test_rms_popup_switching_selector_follows_project_switch_type(monkeypatch, tmp_path) -> None:
     from types import SimpleNamespace
 
-    from PySide6 import QtCore, QtWidgets
+    from PySide6 import QtCore, QtTest, QtWidgets
 
     from results_analysis_app import storage
     from results_analysis_app.main_window import MainWindow
@@ -500,10 +650,13 @@ def test_rms_popup_switching_selector_follows_project_switch_type(monkeypatch, t
         app.processEvents()
         assert window.rms_switching_time_mode == "discrete"
         assert window.rms_switching_time_list is not None
+        assert window.rms_switching_time_all_check is not None
         assert (
             window.rms_switching_time_list.selectionMode()
-            == QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
+            == QtWidgets.QAbstractItemView.SelectionMode.NoSelection
         )
+        assert window.rms_switching_time_all_check.text() == "All switching times"
+        assert window.rms_switching_time_all_check.checkState() == QtCore.Qt.CheckState.Checked
         assert [
             window.rms_switching_time_list.item(index).text()
             for index in range(window.rms_switching_time_list.count())
@@ -512,31 +665,55 @@ def test_rms_popup_switching_selector_follows_project_switch_type(monkeypatch, t
             "10.4 s",
         ]
         assert all(
-            window.rms_switching_time_list.item(index).isSelected()
+            window.rms_switching_time_list.item(index).checkState()
+            == QtCore.Qt.CheckState.Checked
             for index in range(window.rms_switching_time_list.count())
         )
-        selection_model = window.rms_switching_time_list.selectionModel()
-        first = window.rms_switching_time_list.model().index(0, 0)
-        second = window.rms_switching_time_list.model().index(1, 0)
-        selection_model.select(
-            first,
-            QtCore.QItemSelectionModel.SelectionFlag.ClearAndSelect
-            | QtCore.QItemSelectionModel.SelectionFlag.Rows,
+        window.show()
+        app.processEvents()
+        window.rms_button.showMenu()
+        app.processEvents()
+        time_list = window.rms_switching_time_list
+
+        def click_switching_time(
+            row: int,
+            modifiers=QtCore.Qt.KeyboardModifier.NoModifier,
+        ) -> None:
+            item = time_list.item(row)
+            QtTest.QTest.mouseClick(
+                time_list.viewport(),
+                QtCore.Qt.MouseButton.LeftButton,
+                modifiers,
+                time_list.visualItemRect(item).center(),
+            )
+            app.processEvents()
+
+        click_switching_time(1)
+        assert window.session.rms_settings_by_project[project]["switching_times"] == [10.4]
+        assert (
+            window.rms_switching_time_all_check.checkState()
+            == QtCore.Qt.CheckState.PartiallyChecked
         )
-        selection_model.select(
-            second,
-            QtCore.QItemSelectionModel.SelectionFlag.Toggle
-            | QtCore.QItemSelectionModel.SelectionFlag.Rows,
+        QtTest.QTest.mouseClick(
+            window.rms_switching_time_all_check, QtCore.Qt.MouseButton.LeftButton
         )
         app.processEvents()
         assert window.session.rms_settings_by_project[project]["switching_times"] == [10.2, 10.4]
-        selection_model.select(
-            second,
-            QtCore.QItemSelectionModel.SelectionFlag.Toggle
-            | QtCore.QItemSelectionModel.SelectionFlag.Rows,
+        QtTest.QTest.mouseClick(
+            window.rms_switching_time_all_check, QtCore.Qt.MouseButton.LeftButton
         )
         app.processEvents()
+        assert window.session.rms_settings_by_project[project]["switching_times"] == []
+        click_switching_time(1)
+        click_switching_time(0, QtCore.Qt.KeyboardModifier.ControlModifier)
+        assert (
+            window.session.rms_settings_by_project[project]["switching_times"]
+            == [10.2, 10.4]
+        )
+        click_switching_time(1, QtCore.Qt.KeyboardModifier.ControlModifier)
         assert window.session.rms_settings_by_project[project]["switching_times"] == [10.2]
+        click_switching_time(0)
+        assert window.session.rms_settings_by_project[project]["switching_times"] == []
     finally:
         window.close()
         app.processEvents()
@@ -674,6 +851,292 @@ def test_heatmap_settings_dialog_restores_saved_dimensions(monkeypatch, tmp_path
             "layout": "separate",
             "max_panels_per_heatmap": 4,
         }]
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_settings_dialog_separates_project_scope_and_compacts_numeric_fields(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    from PySide6 import QtWidgets
+
+    from results_analysis_app import settings_dialog, storage
+    from results_analysis_app.main_window import MainWindow
+    from results_analysis_app.models import AppSession
+    from results_analysis_app.scanner import ProjectScan
+    from results_analysis_app.sustained_sdpf import SDPFVoltageLimits
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    project = str(tmp_path.resolve())
+    session = AppSession.default()
+    session.add_project(project)
+    monkeypatch.setattr(storage, "load_autosave", lambda: session)
+    monkeypatch.setattr(storage, "save_autosave", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(MainWindow, "refresh_project_scans", lambda *_args, **_kwargs: None)
+    window = MainWindow()
+    try:
+        reset_layout_calls: list[bool] = []
+        window.reset_splitter_layout = lambda: reset_layout_calls.append(True)
+        window.project_scans[project] = ProjectScan(
+            path=tmp_path,
+            exists=True,
+            project_frequency=60.0,
+            final_duration=0.5,
+            sustained_sdpf_limits={
+                voltage: SDPFVoltageLimits(float(voltage), 100.0, 110.0)
+                for voltage in ("22", "66", "161", "230")
+            },
+        )
+        window._select_project_path(project)
+
+        def inspect_dialog(dialog) -> int:
+            assert not any(
+                button.text() == "Reset layout"
+                for button in window.project_controls_group.findChildren(
+                    QtWidgets.QPushButton
+                )
+            )
+            reset_layout_button = dialog.findChild(
+                QtWidgets.QPushButton, "resetLayoutButton"
+            )
+            assert reset_layout_button is not None
+            assert reset_layout_button.text() == "Reset layout"
+            reset_layout_button.click()
+            assert reset_layout_calls == [True]
+            assert dialog.findChild(
+                QtWidgets.QLabel, "layoutResetFeedback"
+            ).text() == "Workspace layout reset; close Settings to view it."
+
+            tab_widget = dialog.findChild(QtWidgets.QTabWidget)
+            assert tab_widget is not None
+            expected_sections = {
+                "Envelope Build": ("buildProjectSettings", "buildSharedSettings"),
+                "Envelope Chart": ("chartProjectSettings", "chartSharedSettings"),
+                "Voltage Um": ("umProjectSettings",),
+                "Events": ("eventsSharedSettings",),
+                "Sustained SDPF": (
+                    "sustainedSharedSettings",
+                    "sustainedProjectSettings",
+                ),
+                "Resonance Checks": ("resonanceSharedSettings",),
+            }
+            for tab_name, object_names in expected_sections.items():
+                tab = tab_widget.widget(
+                    next(
+                        index
+                        for index in range(tab_widget.count())
+                        if tab_widget.tabText(index) == tab_name
+                    )
+                )
+                for object_name in object_names:
+                    assert tab.findChild(QtWidgets.QGroupBox, object_name) is not None
+            pni_case_mode = dialog.findChild(QtWidgets.QCheckBox, "pniCaseModeCheck")
+            assert pni_case_mode is not None
+            assert not pni_case_mode.isChecked()
+
+            project_group = dialog.findChild(
+                QtWidgets.QGroupBox, "sustainedProjectSettings"
+            )
+            assert project_group is not None
+            project_layout = project_group.layout()
+            assert isinstance(project_layout, QtWidgets.QVBoxLayout)
+            top_columns = project_layout.itemAt(0).layout()
+            assert isinstance(top_columns, QtWidgets.QHBoxLayout)
+            assert top_columns.count() == 2
+            assert top_columns.itemAt(0).widget().title() == "Representative ranking"
+            assert top_columns.itemAt(1).widget().title() == "Heatmap settings"
+            grouping_group = dialog.findChild(
+                QtWidgets.QGroupBox, "heatmapGroupingSettings"
+            )
+            panel_group = dialog.findChild(
+                QtWidgets.QGroupBox, "heatmapPanelSettings"
+            )
+            assert grouping_group is not None
+            assert panel_group is not None
+            heatmap_columns = dialog.findChild(
+                QtWidgets.QHBoxLayout, "heatmapSettingsColumns"
+            )
+            assert heatmap_columns is not None
+            assert [
+                heatmap_columns.itemAt(index).widget()
+                for index in range(heatmap_columns.count())
+            ] == [grouping_group, panel_group]
+            limit_table = project_group.findChild(
+                QtWidgets.QTableWidget, "sustainedLimitTable"
+            )
+            assert limit_table is not None
+            assert limit_table.rowCount() == 8
+            sustained_tab_index = next(
+                index
+                for index in range(tab_widget.count())
+                if tab_widget.tabText(index) == "Sustained SDPF"
+            )
+            tab_widget.setCurrentIndex(sustained_tab_index)
+            dialog.resize(1120, 760)
+            dialog.show()
+            app.processEvents()
+            assert limit_table.viewport().height() >= (
+                limit_table.verticalHeader().defaultSectionSize() * limit_table.rowCount()
+            )
+            dialog.close()
+            scope_context = next(
+                label.text()
+                for label in dialog.findChildren(QtWidgets.QLabel)
+                if label.text().startswith("Active project:")
+            )
+            assert tmp_path.name in scope_context
+            fallback_frequency = dialog.findChild(
+                QtWidgets.QDoubleSpinBox, "fallbackFrequencySpin"
+            )
+            assert fallback_frequency is not None
+            assert fallback_frequency.value() == session.envelope_fallback_frequency
+            assert fallback_frequency.isEnabled()
+            assert "waveform frequency auto-detection fails" in (
+                fallback_frequency.toolTip().casefold()
+            )
+            assert "shared fallback frequency" in [
+                label.text().casefold()
+                for label in dialog.findChildren(QtWidgets.QLabel)
+            ]
+            project_frequency_auto = dialog.findChild(
+                QtWidgets.QCheckBox, "projectFrequencyAutoCheck"
+            )
+            project_frequency_value = dialog.findChild(
+                QtWidgets.QLineEdit, "projectFrequencyAutoValue"
+            )
+            assert project_frequency_auto is not None and project_frequency_auto.isChecked()
+            assert project_frequency_value is not None
+            assert project_frequency_value.text() == "60 Hz from Input_Data!B16"
+            assert not project_frequency_value.isEnabled()
+            assert any(
+                label.text() == "Project fallback frequency"
+                for label in dialog.findChildren(QtWidgets.QLabel)
+            )
+            texts = [
+                widget.text()
+                for widget_type in (
+                    QtWidgets.QLabel,
+                    QtWidgets.QCheckBox,
+                    QtWidgets.QPushButton,
+                )
+                for widget in dialog.findChildren(widget_type)
+            ]
+            texts.extend(
+                group.title()
+                for group in dialog.findChildren(QtWidgets.QGroupBox)
+            )
+            assert not any(
+                marker in text for marker in ("[All]", "[Project]", "[Derived]") for text in texts
+            )
+            assert all(
+                spin.maximumWidth() <= 190
+                for spin_type in (QtWidgets.QSpinBox, QtWidgets.QDoubleSpinBox)
+                for spin in dialog.findChildren(spin_type)
+            )
+            fallback_frequency.setValue(57.0)
+            return QtWidgets.QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(QtWidgets.QDialog, "exec", inspect_dialog)
+        settings_dialog.edit_settings(window)
+        assert session.envelope_fallback_frequency == 57.0
+    finally:
+        window.close()
+        app.processEvents()
+
+
+def test_settings_save_project_frequency_mode_and_shared_fallback(
+    monkeypatch,
+    tmp_path,
+) -> None:
+    from PySide6 import QtWidgets
+
+    from results_analysis_app import settings_dialog, storage
+    from results_analysis_app.main_window import MainWindow
+    from results_analysis_app.models import AppSession
+    from results_analysis_app.scanner import ProjectScan
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    project = str(tmp_path.resolve())
+    session = AppSession.default()
+    session.add_project(project)
+    monkeypatch.setattr(storage, "load_autosave", lambda: session)
+    monkeypatch.setattr(storage, "save_autosave", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(MainWindow, "refresh_project_scans", lambda *_args, **_kwargs: None)
+    window = MainWindow()
+    try:
+        window.project_scans[project] = ProjectScan(
+            path=tmp_path,
+            exists=True,
+            project_frequency=60.0,
+            final_duration=0.5,
+        )
+        window._select_project_path(project)
+
+        def set_manual_frequency(dialog) -> int:
+            auto_check = dialog.findChild(
+                QtWidgets.QCheckBox, "projectFrequencyAutoCheck"
+            )
+            auto_value = dialog.findChild(
+                QtWidgets.QLineEdit, "projectFrequencyAutoValue"
+            )
+            manual_value = dialog.findChild(
+                QtWidgets.QDoubleSpinBox, "projectFrequencyManualSpin"
+            )
+            assert auto_check is not None and auto_check.isChecked()
+            assert auto_value is not None
+            assert auto_value.text() == "60 Hz from Input_Data!B16"
+            assert not auto_value.isEnabled()
+            assert manual_value is not None and not manual_value.isEnabled()
+            auto_check.setChecked(False)
+            assert manual_value.isEnabled()
+            manual_value.setValue(55.0)
+            fallback_frequency = dialog.findChild(
+                QtWidgets.QDoubleSpinBox, "fallbackFrequencySpin"
+            )
+            assert fallback_frequency is not None
+            assert fallback_frequency.isEnabled()
+            fallback_frequency.setValue(57.0)
+            return QtWidgets.QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(QtWidgets.QDialog, "exec", set_manual_frequency)
+        settings_dialog.edit_settings(window)
+        assert session.envelope_fallback_frequency == 57.0
+        assert session.envelope_project_frequency_auto_by_project[project] is False
+        assert session.envelope_project_frequency_overrides_by_project[project] == 55.0
+        assert window._project_timing_by_project([project])[project] == {
+            "frequency": 55.0,
+            "final_duration": 0.5,
+            "switch_type": "None",
+            "frequency_source": "project Settings override",
+        }
+
+        def enable_auto_frequency(dialog) -> int:
+            auto_check = dialog.findChild(
+                QtWidgets.QCheckBox, "projectFrequencyAutoCheck"
+            )
+            manual_value = dialog.findChild(
+                QtWidgets.QDoubleSpinBox, "projectFrequencyManualSpin"
+            )
+            assert auto_check is not None and not auto_check.isChecked()
+            assert manual_value is not None and manual_value.value() == 55.0
+            auto_check.setChecked(True)
+            return QtWidgets.QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(QtWidgets.QDialog, "exec", enable_auto_frequency)
+        settings_dialog.edit_settings(window)
+        assert session.envelope_project_frequency_auto_by_project[project] is True
+        assert session.envelope_project_frequency_overrides_by_project[project] == 55.0
+        assert window._project_timing_by_project([project])[project]["frequency"] == 60.0
+        assert window._project_timing_by_project([project])[project]["frequency_source"] == (
+            "Input_Data!B16"
+        )
+
+        window.project_scans[project].project_frequency = None
+        missing_input_frequency = window._project_timing_by_project([project])[project]
+        assert missing_input_frequency["frequency"] == session.envelope_fallback_frequency
+        assert missing_input_frequency["frequency_source"] == "shared Settings fallback"
     finally:
         window.close()
         app.processEvents()
@@ -1432,23 +1895,6 @@ def test_manual_exclusion_cells_expand_delimited_runs_and_buses(monkeypatch) -> 
         app.processEvents()
 
 
-def test_high_voltage_fault_column_uses_cached_statistic_run_mapping(tmp_path) -> None:
-    from results_analysis_app.main_window import _fault_types_by_case_run_for_scan
-    from results_analysis_app.scanner import CaseInfo, ProjectScan
-
-    scan = ProjectScan(
-        path=tmp_path,
-        exists=True,
-        case_infos=[CaseInfo(name="C1", inf_path=tmp_path / "C1_r00001.inf")],
-        fault_types_by_run={1: "AG", 2: "None"},
-    )
-
-    assert _fault_types_by_case_run_for_scan(scan) == {
-        ("c1", 1): "AG",
-        ("c1", 2): "None",
-    }
-
-
 def test_high_voltage_project_switch_reuses_cached_rows_and_fault_types(
     monkeypatch,
     tmp_path,
@@ -1481,21 +1927,36 @@ def test_high_voltage_project_switch_reuses_cached_rows_and_fault_types(
             run=1,
             bus="MM_66_A",
             source=scanner.HIGH_VOLTAGE_SOURCE_PSCAD_LOG,
-        )
+        ),
+        scanner.HighVoltageExclusion(
+            voltage="66",
+            case="C2",
+            run=1,
+            bus="MM_66_B",
+            source=scanner.HIGH_VOLTAGE_SOURCE_PSCAD_LOG,
+        ),
     ]
     window = MainWindow()
     try:
         window.project_scans[project] = scanner.ProjectScan(
             path=tmp_path / "Project",
             exists=True,
-            case_infos=[scanner.CaseInfo("C1", tmp_path / "C1_r00001.inf")],
-            fault_types_by_run={1: "AG"},
+            case_infos=[
+                scanner.CaseInfo("C1", tmp_path / "C1_r00001.inf"),
+                scanner.CaseInfo("C2", tmp_path / "C2_r00001.inf"),
+            ],
+            fault_types_by_case_run={
+                ("c1", 1): "AG",
+                ("c2", 1): "ABG",
+            },
         )
         window._select_project_path(project)
         window._set_high_voltage_proposal_rows(rows)
         window._set_high_voltage_proposal_rows(rows)
         assert calls == {"groups": 1}
         assert window.high_voltage_proposal_table.item(0, 4).text() == "AG"
+        assert window.high_voltage_proposal_table.item(1, 2).text() == "C2"
+        assert window.high_voltage_proposal_table.item(1, 4).text() == "ABG"
     finally:
         window.close()
         app.processEvents()
@@ -1848,9 +2309,13 @@ def test_theme_proxy_paints_widget_and_item_checkboxes_consistently() -> None:
 
 
 def test_spinbox_arrows_remain_visible_in_light_and_dark_themes() -> None:
-    from PySide6 import QtGui, QtWidgets
+    from PySide6 import QtCore, QtGui, QtTest, QtWidgets
 
-    from results_analysis_app.styles import apply_application_theme
+    from results_analysis_app.styles import (
+        ThemedDoubleSpinBox,
+        ThemedSpinBox,
+        apply_application_theme,
+    )
 
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     original_palette = QtGui.QPalette(app.palette())
@@ -1858,38 +2323,68 @@ def test_spinbox_arrows_remain_visible_in_light_and_dark_themes() -> None:
     original_scheme = app.property("colorScheme")
     try:
         for dark in (False, True):
-            apply_application_theme(app, dark=dark)
-            spin = QtWidgets.QDoubleSpinBox()
-            spin.setRange(0.0, 1000.0)
-            spin.setValue(901.39)
-            spin.resize(220, 32)
-            for enabled in (True, False):
-                spin.setEnabled(enabled)
-                spin.show()
-                app.processEvents()
+            theme = apply_application_theme(app, dark=dark)
+            for spin_type in (ThemedSpinBox, ThemedDoubleSpinBox):
+                spin = spin_type()
+                if isinstance(spin, QtWidgets.QDoubleSpinBox):
+                    spin.setRange(0.0, 1000.0)
+                    spin.setValue(901.39)
+                else:
+                    spin.setRange(0, 1000)
+                    spin.setValue(901)
+                spin.resize(220, 32)
+                for enabled in (True, False):
+                    spin.setEnabled(enabled)
+                    spin.show()
+                    app.processEvents()
 
-                image = spin.grab().toImage()
-                background = image.pixelColor(image.width() // 2, image.height() // 2)
-                arrow_x = range(image.width() - 14, image.width() - 1)
-                top_widths = [
-                    sum(image.pixelColor(x, y) != background for x in arrow_x)
-                    for y in range(3, image.height() // 2)
-                ]
-                bottom_widths = [
-                    sum(image.pixelColor(x, y) != background for x in arrow_x)
-                    for y in range(image.height() // 2 + 1, image.height() - 3)
-                ]
-                assert sum(width >= 3 for width in top_widths) >= 3, (
-                    "spin up arrow is not visible for "
-                    f"{'dark' if dark else 'light'} theme "
-                    f"({'enabled' if enabled else 'disabled'} state)"
-                )
-                assert sum(width >= 3 for width in bottom_widths) >= 3, (
-                    "spin down arrow is not visible for "
-                    f"{'dark' if dark else 'light'} theme "
-                    f"({'enabled' if enabled else 'disabled'} state)"
-                )
-            spin.close()
+                    image = spin.grab().toImage()
+                    arrow_color = QtGui.QColor(
+                        theme.text if enabled else theme.disabled_text
+                    )
+                    arrow_x = range(image.width() - 14, image.width() - 2)
+                    regions = (
+                        range(2, image.height() // 2 - 1),
+                        range(image.height() // 2 + 1, image.height() - 2),
+                    )
+                    arrow_pixel_counts = [
+                        sum(
+                            image.pixelColor(x, y) == arrow_color
+                            for x in arrow_x
+                            for y in vertical_range
+                        )
+                        for vertical_range in regions
+                    ]
+                    assert all(count >= 3 for count in arrow_pixel_counts), (
+                        "spin arrows must use the readable theme text color in both "
+                        f"directions for {'dark' if dark else 'light'} theme "
+                        f"({'enabled' if enabled else 'disabled'} state); "
+                        f"found {arrow_pixel_counts} matching pixels"
+                    )
+                spin.setEnabled(True)
+                spin.setValue(100)
+                option = QtWidgets.QStyleOptionSpinBox()
+                spin.initStyleOption(option)
+                for control, expected in (
+                    (QtWidgets.QStyle.SubControl.SC_SpinBoxUp, 101),
+                    (QtWidgets.QStyle.SubControl.SC_SpinBoxDown, 100),
+                ):
+                    rect = spin.style().subControlRect(
+                        QtWidgets.QStyle.ComplexControl.CC_SpinBox,
+                        option,
+                        control,
+                        spin,
+                    )
+                    QtTest.QTest.mouseClick(
+                        spin,
+                        QtCore.Qt.MouseButton.LeftButton,
+                        pos=rect.center(),
+                    )
+                    app.processEvents()
+                    assert spin.value() == expected
+                    option = QtWidgets.QStyleOptionSpinBox()
+                    spin.initStyleOption(option)
+                spin.close()
     finally:
         app.setPalette(original_palette)
         app.setStyleSheet(original_stylesheet)

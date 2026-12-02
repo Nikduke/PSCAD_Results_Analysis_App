@@ -16,6 +16,41 @@ def test_dashboard_voltage_slicer_mapping() -> None:
     assert _dashboard_figure_uses_saved_voltage_filter("LG instantaneous overvoltages") is False
 
 
+def test_report_rebuild_uses_project_frequency_for_rms(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from results_analysis_app import reporting
+
+    project = str(tmp_path.resolve())
+    captured: dict[str, object] = {}
+
+    def select_rows(*_args, **kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(
+        reporting.rms_analysis,
+        "select_rms_rows_from_catalog",
+        select_rows,
+    )
+
+    reporting.build_reports_from_existing_plots(
+        [tmp_path],
+        [],
+        ["66"],
+        [],
+        rms_settings_by_project={
+            project: {"enabled": True, "quantities": ["LG"], "elements": ["MM_66_A"]}
+        },
+        rms_catalog_context_by_project={
+            project: SimpleNamespace(catalog=object(), run_index={})
+        },
+        project_timing_by_project={project: {"frequency": 55.0}},
+    )
+
+    assert captured["frequency_hz"] == 55.0
+
+
 def test_report_image_index_reuses_directory_scan(tmp_path, monkeypatch) -> None:
     from pathlib import Path
 
@@ -45,6 +80,65 @@ def test_report_image_index_reuses_directory_scan(tmp_path, monkeypatch) -> None
     assert len(calls) == 3
 
 
+def test_report_builder_finds_event_plots_by_workbook_group_prefix(
+    tmp_path,
+    monkeypatch,
+) -> None:
+    from pathlib import Path
+
+    from docx import Document
+    from openpyxl import Workbook
+
+    from results_analysis_app import reporting
+    from results_analysis_app.models import ScopeEntry
+
+    project = tmp_path / "Project"
+    project.mkdir()
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "MM_blocks"
+    sheet.append(["Group", "Un", "Um"])
+    sheet.append(["MM_23_ADE50", 230, 245.0])
+    sheet.append(["MM_38_ACA50", 380, 420.0])
+    workbook.save(project / "Input_Data_PSCAD_Python_v11.xlsx")
+    workbook.close()
+
+    event_dir = project / "Plots" / "Generated" / "Full" / "TOV"
+    event_dir.mkdir(parents=True)
+    image_230 = event_dir / "C1_LR01_MM_23_ADE50_005_LGp_LLp_3Ph.png"
+    image_380 = event_dir / "C1_LR02_MM_38_ACA50_005_LGp_LLp_3Ph.png"
+    wrong_prefix = event_dir / "C1_LR03_MM_2300_ADE50_005_LGp_LLp_3Ph.png"
+    for image in (image_230, image_380, wrong_prefix):
+        image.write_bytes(b"placeholder")
+
+    captured_images = []
+    monkeypatch.setattr(reporting, "_is_report_image", lambda _path: True)
+    monkeypatch.setattr(
+        reporting,
+        "_add_centered_report_image",
+        lambda _doc, path: captured_images.append(path),
+    )
+
+    outputs = reporting.build_reports_from_existing_plots(
+        [project],
+        [ScopeEntry.full()],
+        ["230", "380"],
+        ["TOV"],
+    )
+
+    assert captured_images == [image_230, image_380]
+    report_text_by_name = {
+        Path(output).name: "\n".join(
+            paragraph.text for paragraph in Document(output).paragraphs
+        )
+        for output in outputs
+    }
+    assert "TOV" in report_text_by_name["Voltage_230_kV.docx"]
+    assert "TOV" in report_text_by_name["Voltage_380_kV.docx"]
+    assert "230 kV Voltage Assessment" in report_text_by_name["Voltage_230_kV.docx"]
+    assert "380 kV Voltage Assessment" in report_text_by_name["Voltage_380_kV.docx"]
+
+
 def test_plot_report_heading_parses_generated_mm_filename() -> None:
     from pathlib import Path
 
@@ -55,6 +149,13 @@ def test_plot_report_heading_parses_generated_mm_filename() -> None:
     )
 
     assert heading == "Case: C1_S1_66OFT2 | Run: 4 | Element: MM_66_StA | Fault: AG | Trace: LGp & LLp"
+
+    numeric_fault_heading = _plot_heading_from_image_path(
+        Path("C3_F06_MM_66_STRA_7.000000000_030_LGp_LLp_3Ph.png")
+    )
+    assert numeric_fault_heading == (
+        "Case: C3_F06 | Run: 30 | Element: MM_66_STRA | Fault: ABCG | Trace: LGp & LLp"
+    )
 
     no_fault_heading = _plot_heading_from_image_path(
         Path("O1_V3_S3_MM_161_TPC1_002_LGp_LLp_3Ph.png")
@@ -262,6 +363,88 @@ def test_report_logs_unavailable_sustained_cache(tmp_path) -> None:
     )
 
 
+def test_report_includes_cached_heatmaps_without_representative_result(tmp_path, monkeypatch) -> None:
+    from docx import Document
+
+    from results_analysis_app import reporting, sustained_sdpf
+    from results_analysis_app.models import ScopeEntry
+
+    project = tmp_path / "Project"
+    project.mkdir()
+    heatmap = (
+        project
+        / "Plots"
+        / "Generated"
+        / "Full"
+        / "Sustained_SDPF_Heatmap"
+        / "01_Faults"
+        / "MM_66_All_heatmap.png"
+    )
+    heatmap.parent.mkdir(parents=True)
+    heatmap.write_bytes(b"cached heatmap")
+    validation = sustained_sdpf.SustainedSDPFCacheValidation(
+        valid=True,
+        shared_manifest_current=True,
+    )
+    captured_images = []
+    project_key = str(project.resolve())
+
+    monkeypatch.setattr(
+        reporting,
+        "_load_sustained_sdpf_report_results",
+        lambda *_args, **_kwargs: ({}, validation),
+    )
+    monkeypatch.setattr(
+        reporting.sustained_sdpf_heatmap,
+        "heatmap_paths_for_sets",
+        lambda *_args, **_kwargs: [("Faults", [heatmap])],
+    )
+    monkeypatch.setattr(reporting, "_is_report_image", lambda _path: True)
+    monkeypatch.setattr(
+        reporting,
+        "_add_centered_report_image",
+        lambda _doc, path: captured_images.append(path),
+    )
+    monkeypatch.setattr(
+        reporting.sustained_sdpf_heatmap,
+        "clear_heatmaps",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("report rebuilding must not delete heatmaps")
+        ),
+    )
+    monkeypatch.setattr(
+        reporting.sustained_sdpf_heatmap,
+        "generate_heatmap_sets",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            AssertionError("report rebuilding must reuse rendered heatmaps")
+        ),
+    )
+
+    outputs = reporting.build_reports_from_existing_plots(
+        [project],
+        [ScopeEntry.full()],
+        ["66"],
+        [],
+        sustained_sdpf_settings={"enabled": True, "duration_ms": 30.0},
+        sustained_sdpf_heatmap_settings_by_project={
+            project_key: [{"name": "Faults", "settings": {"enabled": True}}],
+        },
+        sustained_payloads_by_project_scope={project_key: {"Full": {}}},
+        sustained_cache_validations_by_project_scope={
+            project_key: {"Full": validation},
+        },
+        render_heatmaps=False,
+    )
+
+    assert len(outputs) == 1
+    assert captured_images == [heatmap]
+    document = Document(outputs[0])
+    report_text = "\n".join(paragraph.text for paragraph in document.paragraphs)
+    assert "No representative Sustained SDPF waveform is selected" in report_text
+    assert "Incidence heatmaps" in report_text
+    assert "Faults" in report_text
+
+
 def test_sustained_report_maps_images_by_population(tmp_path, monkeypatch) -> None:
     from docx import Document
 
@@ -440,7 +623,7 @@ def test_report_places_rms_first_after_event_sections(tmp_path, monkeypatch) -> 
     monkeypatch.setattr(
         reporting,
         "_find_resonance_images",
-        lambda _root, _scope, _check, voltage_type, _voltage, _cache: (
+        lambda _root, _scope, _check, voltage_type, _voltage, _cache, _bus_prefix: (
             [resonance_image] if voltage_type == "LGp" else []
         ),
     )
@@ -497,7 +680,7 @@ def test_report_writes_semantic_rms_headings_and_change_text(tmp_path, monkeypat
     monkeypatch.setattr(reporting, "_is_report_image", lambda _path: True)
     monkeypatch.setattr(reporting, "_add_centered_report_image", lambda *_args: None)
 
-    def find_rms_images(_root, _scope, quantity, _voltage, _cache):
+    def find_rms_images(_root, _scope, quantity, _voltage, _cache, _bus_prefix):
         return [images[f"{quantity}_max"], images[f"{quantity}_min"]]
 
     monkeypatch.setattr(reporting, "_find_rms_images", find_rms_images)

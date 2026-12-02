@@ -51,20 +51,25 @@ def _load_out_values(
     usecols: Iterable[int] | None = None,
     check_cancel: Callable[[], None] | None = None,
 ) -> np.ndarray:
-    if check_cancel is None:
+    try:
+        if check_cancel is None:
+            return np.loadtxt(
+                out_file,
+                dtype=np.float64,
+                skiprows=1,
+                usecols=usecols,
+                ndmin=2,
+            )
         return np.loadtxt(
-            out_file,
+            _out_data_lines(out_file, check_cancel),
             dtype=np.float64,
-            skiprows=1,
             usecols=usecols,
             ndmin=2,
         )
-    return np.loadtxt(
-        _out_data_lines(out_file, check_cancel),
-        dtype=np.float64,
-        usecols=usecols,
-        ndmin=2,
-    )
+    except ValueError as exc:
+        raise ValueError(
+            f"Failed to parse numeric data in PSCAD .out file '{out_file}': {exc}"
+        ) from exc
 
 
 def hash_inf_file(inf_path: Path) -> str:
@@ -205,11 +210,24 @@ def load_out_frame(
         return WaveformFrame(data)
     except (OSError, ValueError, IndexError):
         rows: list[list[float]] = []
-        for line in _out_data_lines(out_file, check_cancel):
+        for line_number, line in enumerate(
+            _out_data_lines(out_file, check_cancel),
+            start=2,
+        ):
             stripped = line.strip()
             if not stripped:
                 continue
-            rows.append([float(token) for token in stripped.split()])
+            row: list[float] = []
+            for column_number, token in enumerate(stripped.split(), start=1):
+                try:
+                    row.append(float(token))
+                except ValueError as exc:
+                    raise ValueError(
+                        f"Could not convert token {token!r} in PSCAD .out file "
+                        f"'{out_file}' at physical line {line_number}, "
+                        f"column {column_number}."
+                    ) from exc
+            rows.append(row)
         return WaveformFrame(np.asarray(rows, dtype=float))
 
 

@@ -57,6 +57,7 @@ class ProjectContext:
     project_file: Path | None
     project_files: list[Path]
     project_mode: ProjectMode
+    pni_case_mode: bool = False
 
 
 @dataclass(slots=True)

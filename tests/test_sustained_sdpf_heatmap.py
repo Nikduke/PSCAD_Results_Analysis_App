@@ -265,6 +265,17 @@ def test_heatmap_grouping_defaults_and_conflicts() -> None:
     assert HeatmapSettings(y_grouping=NONE_GROUPING).normalized(with_faults).y_grouping == NONE_GROUPING
 
 
+def test_heatmap_metadata_keeps_all_faults_from_case_run_mapping() -> None:
+    from results_analysis_app.sustained_sdpf_heatmap import metadata_from_cases
+
+    metadata = metadata_from_cases(
+        ["C1_F01", "C2_F02"],
+        {("c1_f01", 1): "AG", ("c2_f02", 1): "ABG"},
+    )
+
+    assert metadata.fault_types == ("AG", "ABG")
+
+
 def test_default_heatmap_set_name_follows_fault_availability() -> None:
     from results_analysis_app.sustained_sdpf_heatmap import (
         default_heatmap_set_name,
@@ -1098,3 +1109,134 @@ def test_heatmap_rebuild_removes_disabled_sets_and_obsolete_voltages(tmp_path) -
     sustained_sdpf_heatmap.clear_obsolete_heatmap_voltages(tmp_path, "Full", ["66"])
 
     assert not stale_voltage.exists()
+
+
+def test_heatmap_render_cache_reuses_and_invalidates_outputs(tmp_path, monkeypatch) -> None:
+    from results_analysis_app import sustained_sdpf, sustained_sdpf_heatmap, storage
+
+    source = tmp_path / "Input_Data.xlsx"
+    source.write_text("source", encoding="utf-8")
+    sustained_settings = sustained_sdpf.SustainedSDPFSettings(
+        enabled=True,
+        duration_ms=30.0,
+    )
+    heatmap_sets = [
+        sustained_sdpf_heatmap.HeatmapSet(
+            "Faults",
+            sustained_sdpf_heatmap.HeatmapSettings(y_grouping="Fault type"),
+        )
+    ]
+    result = _result("O2_P1_S1", 1, "MM_66_A", margin=0.04, actual=0.04)
+
+    def save_result(item) -> None:
+        stat = source.stat()
+        sustained_sdpf.save_results(
+            tmp_path,
+            "Full",
+            sustained_settings,
+            {"66": item},
+            signature_inputs={
+                "66": {
+                    "files": [
+                        {
+                            "path": str(source),
+                            "size": stat.st_size,
+                            "mtime_ns": stat.st_mtime_ns,
+                        }
+                    ],
+                    "heatmap_case_names": [item.case],
+                }
+            },
+            observations_by_voltage={"66": [item]},
+        )
+
+    render_calls = []
+
+    def fake_render(jobs, **_kwargs):
+        outputs = []
+        for job in jobs:
+            job.output_path.write_bytes(b"\x89PNG\r\n\x1a\nheatmap-test")
+            outputs.append(job.output_path)
+        render_calls.append(outputs)
+        return outputs
+
+    save_result(result)
+    monkeypatch.setattr(sustained_sdpf_heatmap, "_render_heatmap_jobs", fake_render)
+
+    first_groups = sustained_sdpf_heatmap.generate_heatmap_sets(
+        tmp_path,
+        "Full",
+        "66",
+        heatmap_sets,
+        sustained_settings,
+    )
+    first_outputs = first_groups[0][1]
+    assert len(render_calls) == 1
+    cache = storage.load_project_analysis_cache(tmp_path)
+    assert cache["heatmap_renders"]["Full"]["66"]["outputs"]
+
+    logs = []
+    reused_groups = sustained_sdpf_heatmap.generate_heatmap_sets(
+        tmp_path,
+        "Full",
+        "66",
+        heatmap_sets,
+        sustained_settings,
+        log=logs.append,
+    )
+    assert reused_groups == first_groups
+    assert len(render_calls) == 1
+    assert first_outputs[0].is_file()
+    assert any("Reusing unchanged" in message for message in logs)
+
+    changed_sets = [
+        sustained_sdpf_heatmap.HeatmapSet(
+            "MM elements",
+            sustained_sdpf_heatmap.HeatmapSettings(y_grouping="MM element"),
+        )
+    ]
+    sustained_sdpf_heatmap.generate_heatmap_sets(
+        tmp_path,
+        "Full",
+        "66",
+        changed_sets,
+        sustained_settings,
+    )
+    assert len(render_calls) == 2
+
+    changed_result = _result(
+        "O2_P1_S1",
+        1,
+        "MM_66_A",
+        margin=0.05,
+        actual=0.05,
+    )
+    save_result(changed_result)
+    changed_groups = sustained_sdpf_heatmap.generate_heatmap_sets(
+        tmp_path,
+        "Full",
+        "66",
+        changed_sets,
+        sustained_settings,
+    )
+    assert len(render_calls) == 3
+
+    changed_groups[0][1][0].unlink()
+    sustained_sdpf_heatmap.generate_heatmap_sets(
+        tmp_path,
+        "Full",
+        "66",
+        changed_sets,
+        sustained_settings,
+    )
+    assert len(render_calls) == 4
+
+    sustained_sdpf_heatmap.generate_heatmap_sets(
+        tmp_path,
+        "Full",
+        "66",
+        changed_sets,
+        sustained_settings,
+        force=True,
+    )
+    assert len(render_calls) == 5

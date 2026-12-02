@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from pathlib import Path
+from collections.abc import Sequence
 
 
 RUN_PATTERN = re.compile(r"^(?P<case>.+?)_r(?P<run>\d+)$", re.IGNORECASE)
@@ -26,11 +27,14 @@ __all__ = [
     "KNOWN_FAULT_LABELS",
     "case_run_from_inf_path",
     "find_stat_file",
+    "find_stat_files",
     "normalize_fault_label",
     "normalize_fault_raw",
     "parse_case_run_from_stem",
     "parse_manual_run_from_stem",
     "parse_stat_rows",
+    "pni_case_name_from_path",
+    "resolve_inf_path_for_group",
     "safe_float",
 ]
 
@@ -53,6 +57,19 @@ def find_stat_file(directory: Path) -> Path | None:
     return sorted(candidates, key=_stat_file_sort_key)[0]
 
 
+def find_stat_files(directory: Path) -> list[Path]:
+    """Return every statistic file directly in one PSCAD output directory."""
+    if not directory.exists():
+        return []
+    return sorted(
+        path
+        for path in directory.iterdir()
+        if path.is_file()
+        and path.name.lower().startswith("statistic")
+        and path.suffix.lower() == ".out"
+    )
+
+
 def _stat_file_sort_key(path: Path) -> tuple[int, str]:
     name = path.name.lower()
     try:
@@ -70,12 +87,68 @@ def parse_case_run_from_stem(stem: str) -> tuple[str, int] | None:
     return match.group("case"), int(match.group("run"))
 
 
-def case_run_from_inf_path(inf_path: Path) -> tuple[str, int]:
-    """Return the case and run encoded in one standard ``.inf`` filename."""
+def pni_case_name_from_path(path: Path) -> str | None:
+    """Return the logical case folder for a nested PNI subsystem output path."""
+    resolved = Path(path)
+    for case_folder in resolved.parents:
+        if case_folder.name.casefold() != "case_folder":
+            continue
+        try:
+            parts = resolved.relative_to(case_folder).parts
+        except ValueError:
+            return None
+        # Standard PSCAD outputs live directly in Case_folder/<output-dir>.
+        # PNI outputs add another directory level per subsystem project.
+        return parts[0] if len(parts) >= 3 else None
+    return None
+
+
+def case_run_from_inf_path(
+    inf_path: Path,
+    *,
+    pni_case_mode: bool = False,
+) -> tuple[str, int]:
+    """Return the logical case/run for a standard or enabled PNI layout."""
     parsed = parse_case_run_from_stem(inf_path.stem)
     if parsed is None:
         raise ValueError(f"Cannot read case/run from {inf_path.name}")
+    if pni_case_mode:
+        logical_case = pni_case_name_from_path(inf_path)
+        if logical_case:
+            return logical_case, parsed[1]
     return parsed
+
+
+def resolve_inf_path_for_group(
+    source: Path | Sequence[Path],
+    group_label: str,
+) -> Path:
+    """Choose the PNI subsystem INF that contains a requested MM group."""
+    if isinstance(source, Path):
+        return source
+    candidates = [Path(path) for path in source]
+    if not candidates:
+        raise FileNotFoundError(f"No .inf files available for {group_label}")
+    from pscad_plotter_app_v3.services.waveform_io import parse_inf_descriptors
+
+    matches: list[Path] = []
+    for path in candidates:
+        try:
+            descriptors = parse_inf_descriptors(path)
+        except (OSError, ValueError):
+            continue
+        if any(item.Group.casefold() == group_label.casefold() for item in descriptors):
+            matches.append(path)
+    if len(matches) == 1:
+        return matches[0]
+    if not matches:
+        raise FileNotFoundError(
+            f"No PNI subsystem .inf file contains MM group '{group_label}'"
+        )
+    paths = ", ".join(path.name for path in matches[:3])
+    raise ValueError(
+        f"MM group '{group_label}' appears in multiple PNI subsystem .inf files: {paths}"
+    )
 
 
 def parse_manual_run_from_stem(stem: str, project_stem: str) -> tuple[str, int] | None:
@@ -131,7 +204,12 @@ def normalize_fault_raw(value) -> str:
         stripped = value.strip()
         if not stripped or stripped.lower() == "none":
             return "0"
-        return stripped[:-2] if stripped.endswith(".0") else stripped
+        integer_decimal = re.fullmatch(r"([+-]?\d+)\.0+", stripped)
+        if integer_decimal:
+            return str(int(integer_decimal.group(1)))
+        if re.fullmatch(r"[+-]?\d+", stripped):
+            return str(int(stripped))
+        return stripped
     if isinstance(value, float):
         try:
             if value != value:
@@ -149,9 +227,11 @@ def normalize_fault_raw(value) -> str:
     return str(value)
 
 
-def normalize_fault_label(value) -> str:
+def normalize_fault_label(value, *, no_fault_label: str = "No fault") -> str:
     """Map a normalized raw fault code to its human-readable PSCAD label."""
     raw = normalize_fault_raw(value)
+    if raw == "0":
+        return no_fault_label
     return FAULT_CODE_LABELS.get(raw, raw)
 
 
@@ -216,11 +296,15 @@ def parse_stat_rows(stat_path: Path) -> list[dict[str, object]]:
                     fault_value = legacy_fault_value
                     fault_label = legacy_fault_label
 
+            fault_text = "" if fault_value is None else str(fault_value).strip()
+            fault_metadata_missing = not fault_text or fault_text.casefold() == "nan"
+
             rows.append(
                 {
                     "run_number": run_number,
                     "fault_raw": normalize_fault_raw(fault_value),
                     "fault_label": fault_label,
+                    "fault_metadata_missing": fault_metadata_missing,
                     "event_time_s": event_time,
                     "event_times_s": event_times,
                 }

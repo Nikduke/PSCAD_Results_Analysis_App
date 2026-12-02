@@ -23,6 +23,7 @@ def scan_projects(
     voltage_um_overrides_by_project: dict[str, dict[str, float]] | None = None,
     check_cancel: CancelFn | None = None,
     progress: ProgressFn | None = None,
+    pni_case_mode_by_project: dict[str, bool] | None = None,
 ) -> ProjectScanBatch:
     paths = list(project_paths)
     scans = {}
@@ -39,6 +40,9 @@ def scan_projects(
             high_voltage_limit_factor=high_voltage_limit_factor,
             voltage_um_overrides=(voltage_um_overrides_by_project or {}).get(project_path, {}),
             check_cancel=check_cancel,
+            pni_case_mode=bool(
+                (pni_case_mode_by_project or {}).get(project_path, False)
+            ),
         )
         if progress is not None:
             progress(index, total, f"Scanned project: {Path(project_path).name}")
@@ -53,6 +57,7 @@ def scan_projects_cached(
     high_voltage_limit_factor: float = 1.0,
     voltage_um_overrides_by_project: dict[str, dict[str, float]] | None = None,
     *,
+    pni_case_mode_by_project: dict[str, bool] | None = None,
     force: bool = False,
     check_cancel: CancelFn | None = None,
     log: LogFn | None = None,
@@ -75,11 +80,18 @@ def scan_projects_cached(
         if check_cancel is not None:
             check_cancel()
         cached_entry = cache.get("projects", {}).get(project_path)
+        pni_case_mode = bool(
+            (pni_case_mode_by_project or {}).get(project_path, False)
+        )
+        manifest = (
+            scanner.project_scan_manifest(project_path, pni_case_mode=True)
+            if pni_case_mode
+            else scanner.project_scan_manifest(project_path)
+        )
+        manifests[project_path] = manifest
         if force or not isinstance(cached_entry, dict):
             stale_paths.append(project_path)
             continue
-        manifest = scanner.project_scan_manifest(project_path)
-        manifests[project_path] = manifest
         cached = project_scan_cache.cached_scan(
             cache,
             project_path,
@@ -128,6 +140,7 @@ def scan_projects_cached(
                     high_voltage_limit_factor,
                     overrides,
                     check_cancel=check_cancel,
+                    pni_case_mode=pni_case_mode,
                 )
                 if project_path not in refreshed_paths:
                     refreshed_paths.append(project_path)
@@ -212,6 +225,7 @@ def scan_projects_cached(
                     message,
                 )
             ),
+            pni_case_mode_by_project=pni_case_mode_by_project,
         )
         scans.update(fresh.scans)
         if log is not None:

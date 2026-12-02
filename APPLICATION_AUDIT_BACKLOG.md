@@ -85,19 +85,19 @@ Fresh validation completed during this audit: **319 passed, 10 skipped**. The fi
 
 **Current implementation:** `run_analysis_pipeline` assigns five 100-point stage intervals per project and forwards progress from its known-work loops. `MainWindow._on_worker_progress` displays a determinate range whenever `total > 0`, and switches to indeterminate only for unknown/nonpositive totals.
 
-**Evidence / problem:** `UI_UX_AUDIT.md` F-05 still says the app's progress range is explicitly `0, 0` and recommends adding determinate progress. That no longer describes the code. The stale test count in `docs/CURRENT_CONTEXT.md` has been updated to **319 passed, 10 skipped** during this work.
+**Evidence / problem:** `UI_UX_AUDIT.md` F-05 still says the app's progress range is explicitly `0, 0` and recommends adding determinate progress. That no longer describes the code. The **319 passed, 10 skipped** count was recorded for the 2026-09-27 audit; `docs/CURRENT_CONTEXT.md` contains the later validation record.
 
-**Hypothesis tested:** These findings still describe the current application and test state.
+**Hypothesis tested:** The progress finding and validation notes should match the implementation and the dates of the recorded test runs.
 
 **Test / measurement:** Compared the documented F-05 behavior with `main_window._on_worker_progress` and pipeline progress callbacks; ran the full suite with a repository-local pytest basetemp.
 
-**Result:** F-05 remains stale; the documented test count is now current. The latest full suite passed: **319 passed, 10 skipped in 30.71 s**. Default pytest temp setup was blocked by Windows access to the profile temp directory; the isolated repository-local rerun succeeded.
+**Result at audit time (2026-09-27):** The source already reported determinate progress for known work, while `UI_UX_AUDIT.md` still described the original indeterminate-only state. The suite run for that audit passed **319 tests, with 10 skipped, in 30.71 s**. Default pytest temp setup was blocked by Windows access to the profile temp directory; the isolated repository-local rerun succeeded. This is historical validation; `docs/CURRENT_CONTEXT.md` records the later 2026-10-26 result.
 
-**Recommended update:** In a separate documentation pass, mark F-05 as implemented/partially implemented and document what remains (e.g. progress is stage/work-count progress, not an ETA; some opaque operations may remain indeterminate). Keep this as documentation-only work.
+**Resolution (2026-10-28):** `UI_UX_AUDIT.md` now marks F-05 partially resolved: known-work loops report count-based progress, while opaque operations may remain indeterminate and no ETA is provided. This was a documentation-only update.
 
 **Expected benefit:** Avoids repeating completed UI work or presenting stale validation status as current. No runtime speed increase.
 
-**Correctness / regression checks:** Confirm the docs distinguish determinate known-work progress from indeterminate opaque work; rerun the documented test command and ensure the reported count matches.
+**Correctness / regression checks:** Rechecked `MainWindow._on_worker_progress` and the stage callbacks against the updated audit text. No runtime code or tests changed in this documentation pass.
 
 **Affected areas:** `UI_UX_AUDIT.md`, `docs/CURRENT_CONTEXT.md`.
 

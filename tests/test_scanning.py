@@ -23,6 +23,142 @@ def test_voltage_configs_read_mm_blocks(tmp_path) -> None:
     assert configs["330"].um == 362.0
 
 
+def test_mm_blocks_un_labels_voltage_and_group_prefix_routes_waveforms(tmp_path) -> None:
+    from openpyxl import Workbook
+
+    from results_analysis_app.project_config import discover_voltage_data
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "MM_blocks"
+    sheet.append(["Group", "Un", "Um"])
+    sheet.append(["MM_23_WTT31", 230, 245.0])
+    sheet.append(["MM_38_WTT31", 380, 410.0])
+    workbook.save(tmp_path / "Input_Data_PSCAD_Python_v11.xlsx")
+    workbook.close()
+
+    inf_dir = tmp_path / "Case_folder" / "C1.if18"
+    inf_dir.mkdir(parents=True)
+    inf_path = inf_dir / "C1_r00001.inf"
+    inf_path.write_text(
+        '1 Desc="MM_23_LGp_A" Group="MM_23_WTT31"\n'
+        '2 Desc="MM_38_LGp_A" Group="MM_38_WTT31"\n'
+        '3 Desc="MM_66_LGp_A" Group="MM_66_WTT31"\n',
+        encoding="utf-8",
+    )
+
+    available, configs = discover_voltage_data(tmp_path, inf_paths=[inf_path])
+
+    assert available == ["66", "230", "380"]
+    assert configs["230"].bus_prefix == "MM_23"
+    assert configs["380"].bus_prefix == "MM_38"
+
+
+def test_voltage_um_prefix_alias_migrates_and_conflicts_are_rejected(tmp_path) -> None:
+    import pytest
+    from openpyxl import Workbook
+
+    from results_analysis_app.project_config import load_voltage_configs
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "MM_blocks"
+    sheet.append(["Group", "Un", "Um"])
+    sheet.append(["MM_23_WTT31", 230, 245.0])
+    workbook.save(tmp_path / "Input_Data_PSCAD_Python_v11.xlsx")
+    workbook.close()
+
+    migrated = load_voltage_configs(tmp_path, um_overrides={"23": 246.0})
+    equal_aliases = load_voltage_configs(
+        tmp_path,
+        um_overrides={"23": 246.0, "230": 246.0},
+    )
+
+    assert list(migrated) == ["230"]
+    assert migrated["230"].bus_prefix == "MM_23"
+    assert migrated["230"].um == 246.0
+    assert list(equal_aliases) == ["230"]
+    with pytest.raises(ValueError, match="Conflicting Um overrides for 230 kV"):
+        load_voltage_configs(tmp_path, um_overrides={"23": 246.0, "230": 247.0})
+
+
+def test_high_voltage_log_warns_and_skips_conflicting_um_overrides(tmp_path) -> None:
+    from openpyxl import Workbook
+
+    from results_analysis_app.scanner import (
+        HighVoltageMeasurement,
+        high_voltage_exclusions_from_measurements,
+    )
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "MM_blocks"
+    sheet.append(["Group", "Un", "Um"])
+    sheet.append(["MM_23_WTT31", 230, 245.0])
+    workbook.save(tmp_path / "Input_Data_PSCAD_Python_v11.xlsx")
+    workbook.close()
+
+    rows, warnings = high_voltage_exclusions_from_measurements(
+        tmp_path,
+        [
+            HighVoltageMeasurement(
+                voltage="230",
+                case="C1",
+                run=1,
+                bus="MM_23_WTT31",
+                measurement="LGp",
+                signal="MM_LGp_a",
+                file="C1_r00001.out",
+                max_abs=1000.0,
+            )
+        ],
+        5.0,
+        um_overrides={"23": 246.0, "230": 247.0},
+    )
+
+    assert rows == []
+    assert len(warnings) == 1
+    assert "Conflicting Um overrides for 230 kV" in warnings[0]
+
+
+def test_high_voltage_log_uses_un_key_for_mm_prefix_measurement(tmp_path) -> None:
+    from openpyxl import Workbook
+
+    from results_analysis_app.scanner import (
+        HighVoltageMeasurement,
+        high_voltage_exclusions_from_measurements,
+    )
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "MM_blocks"
+    sheet.append(["Group", "Un", "Um"])
+    sheet.append(["MM_23_WTT31", 230, 245.0])
+    workbook.save(tmp_path / "Input_Data_PSCAD_Python_v11.xlsx")
+    workbook.close()
+
+    rows, warnings = high_voltage_exclusions_from_measurements(
+        tmp_path,
+        [
+            HighVoltageMeasurement(
+                voltage="23",
+                case="C1",
+                run=1,
+                bus="MM_23_WTT31",
+                measurement="LGp",
+                signal="MM_LGp_a",
+                file="C1_r00001.out",
+                max_abs=500.0,
+            )
+        ],
+        1.0,
+    )
+
+    assert warnings == []
+    assert len(rows) == 1
+    assert rows[0].voltage == "230"
+
+
 def test_project_frequency_reads_input_data_b16(tmp_path) -> None:
     from openpyxl import Workbook
 
@@ -155,6 +291,47 @@ def test_project_scan_caches_existing_um_and_sdpf_limits(tmp_path) -> None:
     assert scan.sustained_sdpf_limits["161"].peak("LLp") == 325.0 * 2**0.5
 
 
+def test_cached_voltage_prefix_aliases_are_normalized_to_workbook_un(tmp_path) -> None:
+    from results_analysis_app.project_scan_cache import _deserialize_scan
+
+    scan = _deserialize_scan(
+        str(tmp_path),
+        {
+            "available_voltages": ["23", "230", "38", "380", "66"],
+            "high_voltage_exclusions": [
+                {
+                    "voltage": "23",
+                    "case": "C1",
+                    "run": 1,
+                    "bus": "MM_23_WTT31",
+                    "source": "Analysis",
+                }
+            ],
+            "high_voltage_log_measurements": [
+                {
+                    "voltage": "23",
+                    "case": "C1",
+                    "run": 1,
+                    "bus": "MM_23_WTT31",
+                    "measurement": "LGp",
+                    "signal": "MM_LGp_a",
+                    "file": "C1_r00001.out",
+                    "max_abs": 500.0,
+                }
+            ],
+            "voltage_configs": {
+                "230": {"voltage": "230", "bus_prefix": "MM_23", "um": 245.0},
+                "380": {"voltage": "380", "bus_prefix": "MM_38", "um": 410.0},
+            },
+        },
+    )
+
+    assert scan is not None
+    assert scan.available_voltages == ["66", "230", "380"]
+    assert scan.high_voltage_exclusions[0].voltage == "230"
+    assert scan.high_voltage_log_measurements[0].voltage == "230"
+
+
 def test_project_scan_ignores_corrupt_envelope_workbook(tmp_path) -> None:
     from results_analysis_app import scanner
 
@@ -215,6 +392,36 @@ def test_high_voltage_proposals_prefer_base_envelope_workbook(tmp_path) -> None:
     assert [row.case for row in rows] == ["BaseCase"]
     assert rows[0].source == "Analysis"
     assert rows[0].excluded is True
+
+
+def test_old_prefix_named_envelope_proposals_use_workbook_un(tmp_path) -> None:
+    from openpyxl import Workbook
+
+    from results_analysis_app.scanner import _collect_high_voltage_exclusions
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.title = "MM_blocks"
+    sheet.append(["Group", "Un", "Um"])
+    sheet.append(["MM_23_WTT31", 230, 245.0])
+    workbook.save(tmp_path / "Input_Data_PSCAD_Python_v11.xlsx")
+    workbook.close()
+
+    envelope_dir = tmp_path / "Voltage_envelope" / "Full"
+    envelope_dir.mkdir(parents=True)
+    output = Workbook()
+    sheet = output.active
+    sheet.title = "High voltage exclusions"
+    sheet.append(["Case", "Run", "MM_name", "Signal"])
+    sheet.append(["C1", 1, "MM_23_WTT31", "V_a"])
+    output.save(envelope_dir / "MM_23.xlsx")
+    output.close()
+
+    rows, warnings = _collect_high_voltage_exclusions(tmp_path)
+
+    assert warnings == []
+    assert len(rows) == 1
+    assert rows[0].voltage == "230"
 
 
 def test_high_voltage_proposals_mark_log_and_analysis_sources(tmp_path, monkeypatch) -> None:
@@ -296,7 +503,7 @@ def test_scan_cache_deserializer_tolerates_null_collections(tmp_path) -> None:
     assert scan.messages == []
 
 
-def test_project_fault_types_read_one_statistic_file(tmp_path, monkeypatch) -> None:
+def test_project_fault_types_read_case_run_mapping_from_statistic_file(tmp_path, monkeypatch) -> None:
     from results_analysis_app import voltage_envelope
 
     project = tmp_path / "Project"
@@ -313,14 +520,67 @@ def test_project_fault_types_read_one_statistic_file(tmp_path, monkeypatch) -> N
     calls = []
     original_read = voltage_envelope._read_stat_file
 
-    def counted_read(path):
+    def counted_read(path, pni_case_mode=False):
         calls.append(path)
-        return original_read(path)
+        return original_read(path, pni_case_mode)
 
     monkeypatch.setattr(voltage_envelope, "_read_stat_file", counted_read)
 
-    assert voltage_envelope.read_project_fault_types(project) == {1: "AG", 2: "ABG"}
+    assert voltage_envelope.read_project_fault_types(project) == {
+        ("c1", 1): "AG",
+        ("c1", 2): "ABG",
+    }
     assert calls == [statistic]
+
+
+def test_project_fault_types_keep_reused_run_numbers_separate_by_case(tmp_path) -> None:
+    from results_analysis_app import voltage_envelope
+
+    project = tmp_path / "Project"
+    statistics = {
+        "C1.if18": "1",
+        "C2.if18": "4",
+    }
+    for folder, fault_type in statistics.items():
+        statistic = project / "Case_folder" / folder / "Statistic_0001.out"
+        statistic.parent.mkdir(parents=True, exist_ok=True)
+        statistic.write_text(
+            "Run# Tswitch Fault_type Fault_time\n"
+            f"1 10.2 {fault_type} 10.1\n",
+            encoding="utf-8",
+        )
+
+    assert voltage_envelope.read_project_fault_types(project) == {
+        ("c1", 1): "AG",
+        ("c2", 1): "ABG",
+    }
+
+
+def test_fault_code_normalization_handles_decimal_statistic_tokens(tmp_path) -> None:
+    import pandas as pd
+
+    from pscad_plotter_app_v3.services.project_conventions import (
+        normalize_fault_label,
+        normalize_fault_raw,
+        parse_stat_rows,
+    )
+    from results_analysis_app import voltage_envelope
+
+    statistic = tmp_path / "Statistic_01_01.out"
+    statistic.write_text(
+        "Run# Tswitch Fault_type Fault_time\n"
+        "30 10.2 7.000000000 10.1\n",
+        encoding="utf-8",
+    )
+
+    row = parse_stat_rows(statistic)[0]
+    assert row["fault_raw"] == "7"
+    assert row["fault_label"] == "ABCG"
+    assert normalize_fault_raw("0007.000000000") == "7"
+    assert normalize_fault_label("7.000000000") == "ABCG"
+    assert voltage_envelope._map_faults(
+        pd.DataFrame({"Fault_type": ["7.000000000", 7.0, 0.0]})
+    )["Fault_type"].tolist() == ["ABCG", "ABCG", "None"]
 
 
 def test_numpy_statistic_parser_matches_legacy_parser(tmp_path) -> None:
@@ -399,7 +659,7 @@ def test_project_scan_cache_reuses_unchanged_scan_and_invalidates_changed_inputs
         exists=True,
         chips=["Ready"],
         case_infos=[scanner.CaseInfo(name="C1", inf_path=inf_path)],
-        fault_types_by_run={1: "AG"},
+        fault_types_by_case_run={("c1", 1): "AG", ("c2", 1): "ABG"},
         high_voltage_exclusions=[
             scanner.HighVoltageExclusion(
                 voltage="66",
@@ -441,7 +701,10 @@ def test_project_scan_cache_reuses_unchanged_scan_and_invalidates_changed_inputs
 
     assert cached is not None
     assert cached.available_voltages == ["66"]
-    assert cached.fault_types_by_run == {1: "AG"}
+    assert cached.fault_types_by_case_run == {
+        ("c1", 1): "AG",
+        ("c2", 1): "ABG",
+    }
     assert cached.voltage_configs["66"].um == 72.0
     assert cached.sustained_sdpf_limits["66"].rms("LGp") == 140.0
     assert cached.sustained_sdpf_limit_warnings == ["example warning"]

@@ -2,7 +2,9 @@
 
 Date: 2026-09-26
 
-Status: audit with one follow-up visual correction. The broader audit recommendations remain unimplemented.
+Status: audit with follow-up implementation updates. The spin-box arrow
+correction and known-work progress reporting are implemented; the remaining
+broader recommendations are still open.
 
 ## Executive judgement
 
@@ -12,14 +14,14 @@ the project header, the preview table and run log provide useful observability,
 and the light/dark styling is coherent. The largest usability risks are not
 cosmetic. They are the lack of first-run guidance, the ambiguous distinction
 between the active project and checked projects, the unlabeled RMS enable
-control, the dense/duplicated action surface, and the absence of determinate
-progress for long analysis runs.
+control, the dense/duplicated action surface, and limited progress detail for
+long or opaque operations. Known-work loops now report count-based progress.
 
 The highest-value update would be a small information-architecture pass around
 the existing widgets rather than a redesign: make the empty state actionable,
 make selection scope explicit, give RMS a real label, group the stage actions,
-and expose progress at the same project/scope/stage granularity already used by
-the analysis pipeline.
+and explain which long-running operations have measurable progress and which
+remain indeterminate.
 
 ## Scope and evidence
 
@@ -239,35 +241,34 @@ retain the same narrow operations and direct access.
 other currently separate operations. Preserve the current stage boundaries and
 tooltips as secondary detail.
 
-### F-05 — Long-running work has no determinate progress model
+### F-05 — Long-running work has limited progress context
 
 Severity: High
-Type: Confirmed feedback problem
+Type: Partially resolved feedback finding
 
-**Current behaviour.** Starting a background action disables most of the
-workspace, shows Stop, changes the status text, and displays an indeterminate
-progress bar. The log receives timestamped messages. The progress range is
-explicitly 0, 0, so it cannot show completed projects, scopes, voltages, or
-stage progress.
+**Original audit observation (2026-09-26).** The audit harness showed an
+indeterminate progress bar for long-running work, and this finding recommended
+progress for known project, scope, voltage, and stage loops.
 
-**Problem.** Envelope reads, plotting, Excel exports, and reports can take long
-enough that users cannot estimate whether the run is advancing, which project
-is active, or how much work remains. A log is useful for diagnosis but is a
-poor primary progress indicator.
+**Current behaviour (checked 2026-10-28).** `MainWindow._on_worker_progress`
+sets a determinate range and displays the current count when a worker reports a
+positive total. It uses an indeterminate range only when the operation reports
+an unknown or nonpositive total. The connected analysis pipeline reports
+progress for its known work loops.
 
-**Evidence.** The busy harness state showed status Running analysis, an
-indeterminate visible progress bar, and Stop enabled. The implementation is
-in main_window.py:3898-3934 and main_window.py:4054-4110.
+**Remaining limitation.** Progress counts completed work units; it is not an
+elapsed-time or time-remaining estimate. Operations without a reliable total
+can still be indeterminate, and the interface does not provide a universal
+completion estimate.
 
-**Proposed improvement.** Keep the current busy lock and Stop action, but add
-stage/project/scope progress where counts are known, for example:
-Envelope build — project 2/5 — scope Full — voltage 161/230 kV.
-Use determinate progress for known loops, an indeterminate state only for
-single opaque Excel/file operations, and a completion summary with outputs,
-skips, warnings, and failures.
+**Recommendation.** Keep progress tied to real work counts and retain the
+indeterminate state for opaque operations. Add more specific project/scope or
+completion detail only where the workflow can report it reliably.
 
-**Expected benefit.** Users can trust that a large run is progressing and can
-make a better decision about waiting or stopping.
+**Evidence.** The current implementation is in
+`main_window.py` (`MainWindow._on_worker_progress`) and the stage callbacks in
+`actions.py` / `main_window.py`. The prior harness observation is retained as
+historical audit evidence, not as a description of the current UI.
 
 **Guardrail.** Progress must reflect completed work, not an invented time
 estimate. Keep the log as the detailed audit trail and preserve safe
@@ -571,7 +572,7 @@ the connected path, while narrow rebuild operations remain explicit.
 3. F-03 — Explain active project versus checked projects.
 4. F-04 — Create a clear primary action path and disambiguate duplicate stage
    labels.
-5. F-05 — Add determinate stage/project/scope progress.
+5. F-05 — Improve progress detail where reliable work counts are available.
 6. F-06 — Introduce a usable narrow-layout mode.
 7. F-08 — Make editable engineering cells validate visibly before acceptance.
 
@@ -603,6 +604,6 @@ the connected path, while narrow rebuild operations remain explicit.
 5. The preview/log monitoring area and conditional proposal tabs, with the
    clarity improvements above.
 
-Other than the spin-box arrow correction documented above, no findings from
-this audit have been implemented. The remaining recommendations are intended
-to be discussed and prioritized before a broader production UI update.
+The spin-box arrow correction and the known-work portion of F-05 have since
+been implemented. F-05's remaining limit is documented above; the other audit
+recommendations remain candidates for discussion before a broader UI update.

@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import asdict, dataclass, replace
@@ -30,7 +31,7 @@ RESULT_VERSION = 19
 # schema/version.
 SUMMARY_WORKBOOK_VERSION = 4
 SOURCE_MANIFEST_VERSION = 1
-DEFAULT_SUSTAINED_DURATION_MS = 30.0
+DEFAULT_SUSTAINED_DURATION_MS = 20.0
 # CIGRE/TB 913 expresses the safety factor as 1.15.  The usable threshold is
 # therefore the SDPF limit divided by 1.15; this is not the same calculation as
 # subtracting 15 percent (0.85 × limit).
@@ -2339,13 +2340,16 @@ def _summary_sheet(
     worksheet = workbook.create_sheet(title)
     materialized = list(rows)
     context_rows = list(context)
+    title_font = Font(name="Arial", bold=True, size=14, color="1F4E78")
+    bold_font = Font(name="Arial", bold=True)
+    body_font = Font(name="Arial")
     worksheet["A1"] = title
-    worksheet["A1"].font = Font(name="Arial", bold=True, size=14, color="1F4E78")
+    worksheet["A1"].font = title_font
     for row_index, (label, value) in enumerate(context_rows, start=2):
         label_cell = worksheet.cell(row_index, 1, label)
-        label_cell.font = Font(name="Arial", bold=True)
+        label_cell.font = bold_font
         value_cell = worksheet.cell(row_index, 2, value)
-        value_cell.font = Font(name="Arial")
+        value_cell.font = body_font
     header_row = len(context_rows) + 3
     for column_index, header in enumerate(headers, start=1):
         worksheet.cell(header_row, column_index, header)
@@ -2357,7 +2361,7 @@ def _summary_sheet(
     last_column = get_column_letter(len(headers))
     for column_index, header in enumerate(headers, start=1):
         cell = worksheet.cell(header_row, column_index)
-        cell.font = Font(name="Arial", bold=True)
+        cell.font = bold_font
         cell.fill = PatternFill("solid", fgColor="D9EAF7")
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
         worksheet.column_dimensions[get_column_letter(column_index)].width = max(
@@ -2374,7 +2378,7 @@ def _summary_sheet(
     )
     for row in worksheet.iter_rows(min_row=header_row + 1):
         for cell in row:
-            cell.font = Font(name="Arial")
+            cell.font = body_font
     if materialized:
         table = Table(
             displayName=table_name,
@@ -2543,11 +2547,18 @@ def _compact_signature_inputs(
         path = Path(str(raw_path))
         return path if path.is_absolute() else project_root / path
 
+    relative_paths: dict[Path, str] = {}
+
+    def relative_path(path: Path) -> str:
+        if path not in relative_paths:
+            relative_paths[path] = _source_relative_path(project_root, path)
+        return relative_paths[path]
+
     def relative_root(raw_path: Any) -> str:
-        return _source_relative_path(project_root, project_path(raw_path).parent)
+        return relative_path(project_path(raw_path).parent)
 
     def normalize_entry(entry: list[Any]) -> list[Any]:
-        entry[0] = _source_relative_path(project_root, project_path(entry[0]))
+        entry[0] = relative_path(project_path(entry[0]))
         return entry
 
     normalized: dict[str, dict[str, Any]] = {}
@@ -2850,6 +2861,7 @@ def _compact_source_entries(
 ) -> list[list[Any]]:
     """Recreate the small metadata input used by a compact source fingerprint."""
     candidates: list[Path] = []
+    scanned_stats: dict[Path, os.stat_result | None] = {}
     if include_static:
         candidates.extend(
             [
@@ -2862,11 +2874,30 @@ def _compact_source_entries(
         source_root = Path(str(raw_root))
         if not source_root.is_absolute():
             source_root = project_root / source_root
+        scanned: dict[str, list[tuple[Path, os.stat_result | None]]] = {
+            ".inf": [],
+            ".out": [],
+        }
         try:
-            candidates.extend(sorted(source_root.glob("*.inf")))
-            candidates.extend(sorted(source_root.glob("*.out")))
+            with os.scandir(source_root) as source_entries:
+                for entry in source_entries:
+                    suffix = ".inf" if entry.name.casefold().endswith(".inf") else (
+                        ".out" if entry.name.casefold().endswith(".out") else None
+                    )
+                    if suffix is None:
+                        continue
+                    path = Path(entry.path)
+                    try:
+                        stat = entry.stat()
+                    except OSError:
+                        stat = None
+                    scanned[suffix].append((path, stat))
         except OSError:
             continue
+        for suffix in (".inf", ".out"):
+            for path, stat in sorted(scanned[suffix], key=lambda item: item[0]):
+                candidates.append(path)
+                scanned_stats[path] = stat
     for raw_path in extra_files:
         path = Path(str(raw_path))
         if not path.is_absolute():
@@ -2880,9 +2911,14 @@ def _compact_source_entries(
         if relative in seen:
             continue
         seen.add(relative)
-        try:
-            stat = path.stat()
-        except OSError:
+        if path in scanned_stats:
+            stat = scanned_stats[path]
+        else:
+            try:
+                stat = path.stat()
+            except OSError:
+                stat = None
+        if stat is None:
             entries.append([relative, None, None])
         else:
             entries.append([relative, int(stat.st_size), int(stat.st_mtime_ns)])

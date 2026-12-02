@@ -9,6 +9,7 @@ import hashlib
 import json
 import re
 import shutil
+import tempfile
 import warnings
 from pathlib import Path
 from typing import Any
@@ -69,7 +70,11 @@ from pscad_plotter_app_v3.services.waveform_io import (
     out_file_for_pgb,
     parse_inf_descriptors,
 )
-from pscad_plotter_app_v3.services.project_conventions import case_run_from_inf_path
+from pscad_plotter_app_v3.services.project_conventions import (
+    case_run_from_inf_path,
+    normalize_fault_label,
+    pni_case_name_from_path,
+)
 
 
 FrequencyFallbackFn = Callable[[str], None]
@@ -106,6 +111,12 @@ ENVELOPE_HEADERS = [
     "Fault_type_A", "Fault_type_B", "Fault_type_C",
     "MM_name_A", "MM_name_B", "MM_name_C",
     "Max_all", "Case_all", "Run_all", "Fault_type_all", "MM_name_all",
+]
+DASHBOARD_ENVELOPE_HEADERS = [
+    "Time (s)",
+    "Max_A", "Max_B", "Max_C",
+    "MM_name_A", "MM_name_B", "MM_name_C",
+    "Max_all", "Case", "Run", "Fault_type", "MM_name_all",
 ]
 NONCONV_COLUMNS = ["Case", "Run", "Fault_type", "Source", "Signal", "Reason", "Value", "File"]
 HIGH_VOLTAGE_COLUMNS = ["Case", "Run", "Fault_type", "MM_name", "Measurement", "Signal", "File", "Excluded_values", "Max_abs", "Limit"]
@@ -170,12 +181,14 @@ def _run_data_cache_signature(
     sustained_settings: sustained_sdpf.SustainedSDPFSettings,
     sustained_limits: sustained_sdpf.SDPFVoltageLimits | None,
     sustained_frequency: float,
+    pni_case_mode: bool = False,
 ) -> str:
     return _cache_signature(
         {
             "version": envelope_data_cache.CACHE_VERSION,
             "envelope_calculation_version": ENVELOPE_CALCULATION_VERSION,
             "voltage": voltage_key,
+            "pni_case_mode": bool(pni_case_mode),
             "bus_prefix": bus_prefix,
             "bus_um": bus_um,
             "high_voltage_limit_factor": high_voltage_limit_factor,
@@ -551,6 +564,7 @@ def _refresh_cached_presentation(
     chart_top_left_cell: str | None,
     chart_size: dict[str, float],
     build_charts: bool,
+    dashboard_csvs_enabled: bool,
     log: LogFn | None,
     check_cancel: CancelFn | None,
     calculation_signature: str,
@@ -581,8 +595,20 @@ def _refresh_cached_presentation(
     data_outputs = artifact_paths("data_outputs")
     resonance_workbooks = artifact_paths("resonance_workbooks")
     sustained_summary_outputs = artifact_paths("sustained_summary_outputs")
+    dashboard_csv_outputs = (
+        artifact_paths("dashboard_csv_outputs") if dashboard_csvs_enabled else []
+    )
     raw_chart_inputs = artifacts.get("chart_inputs", [])
-    if None in (result_outputs, data_outputs, resonance_workbooks, sustained_summary_outputs):
+    if None in (
+        result_outputs,
+        data_outputs,
+        resonance_workbooks,
+        sustained_summary_outputs,
+    ):
+        return None
+    if dashboard_csvs_enabled and (
+        dashboard_csv_outputs is None or not dashboard_csv_outputs
+    ):
         return None
     if not isinstance(raw_chart_inputs, list):
         return None
@@ -651,6 +677,7 @@ def _refresh_cached_presentation(
         *(data_outputs or []),
         *(resonance_workbooks or []),
         *(sustained_summary_outputs or []),
+        *(dashboard_csv_outputs or []),
         *chart_outputs,
     ]
     artifacts = {
@@ -663,6 +690,10 @@ def _refresh_cached_presentation(
         "sustained_summary_outputs": [
             _relative_project_path(project_root, path)
             for path in sustained_summary_outputs or []
+        ],
+        "dashboard_csv_outputs": [
+            _relative_project_path(project_root, path)
+            for path in dashboard_csv_outputs or []
         ],
         "resonance_workbooks": [
             _relative_project_path(project_root, path)
@@ -688,6 +719,7 @@ def _refresh_cached_presentation(
             *(result_outputs or []),
             *(data_outputs or []),
             *(resonance_workbooks or []),
+            *(dashboard_csv_outputs or []),
         ],
         presentation_outputs=chart_outputs,
     )
@@ -704,6 +736,7 @@ class _VoltageBuildResult:
     sustained_observations: dict[tuple[str, str], list[sustained_sdpf.SustainedSDPFResult]] = field(default_factory=dict)
     sustained_signature_inputs: dict[tuple[str, str], dict[str, Any]] = field(default_factory=dict)
     cache_updates: dict[Path, envelope_data_cache.RunData] = field(default_factory=dict)
+    dashboard_csv_fragments: list[tuple[str, str, Path, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -750,6 +783,8 @@ def build_voltage_envelopes(
     sustained_sdpf_limits_by_voltage: dict[str, sustained_sdpf.SDPFVoltageLimits] | None = None,
     nonconv_cases: Iterable[Any] | None = None,
     progress: ProgressFn | None = None,
+    create_dashboard_csvs: bool = False,
+    pni_case_mode: bool = False,
 ) -> list[Path]:
     started = time.perf_counter()
     project_root = Path(project_root)
@@ -764,7 +799,11 @@ def build_voltage_envelopes(
     total_workers = _configured_worker_count(envelope_workers)
     _log(log, f"Reading statistic and convergence data: {project_root.name}")
     stat_started = time.perf_counter()
-    df_stat = _read_stat_files(project_root, log=log)
+    df_stat = _read_stat_files(
+        project_root,
+        log=log,
+        pni_case_mode=pni_case_mode,
+    )
     cb_iip_limit = normalize_positive_float(nonconv_cb_iip_limit, NONCONV_CB_IIP_LIMIT)
     cb_iir_limit = normalize_positive_float(nonconv_cb_iir_limit, NONCONV_CB_IIR_LIMIT)
     nonconv_warnings: list[str] = []
@@ -777,6 +816,7 @@ def build_voltage_envelopes(
             warnings=nonconv_warnings,
             worker_count=total_workers,
             check_cancel=check_cancel,
+            pni_case_mode=pni_case_mode,
         )
     else:
         df_nonconv = _nonconv_dataframe(nonconv_cases)
@@ -825,11 +865,37 @@ def build_voltage_envelopes(
             _log(log, "No-settle growth skipped: manual analysis start time is enabled, so physical release detection is bypassed.")
     settings_fallback_frequency = normalize_positive_float(envelope_fallback_frequency, DEFAULT_ENVELOPE_FALLBACK_FREQUENCY)
     project_frequency = project_timing.frequency
+    project_frequency_source = project_timing.frequency_source
     fallback_frequency = project_frequency or settings_fallback_frequency
-    if project_frequency is not None:
-        _log(log, f"Fallback frequency from Input_Data!B16: {fallback_frequency:g} Hz")
+    if project_frequency_source == "shared Settings fallback":
+        _log(
+            log,
+            "Frequency selection: waveform auto-detection first; no project fallback "
+            f"is available, so shared Settings fallback {fallback_frequency:g} Hz is next.",
+        )
+    elif project_frequency is not None:
+        if project_frequency_source == "project Settings override":
+            project_fallback_description = (
+                f"manual project fallback {fallback_frequency:g} Hz from Settings"
+            )
+        elif project_frequency_source == "Input_Data!B16":
+            project_fallback_description = (
+                f"project fallback {fallback_frequency:g} Hz from Input_Data!B16"
+            )
+        else:
+            project_fallback_description = f"configured project fallback {fallback_frequency:g} Hz"
+        _log(
+            log,
+            "Frequency selection: waveform auto-detection first; if it fails, use "
+            f"{project_fallback_description}.",
+        )
     else:
-        _log(log, f"Fallback frequency from Settings: {fallback_frequency:g} Hz")
+        _log(
+            log,
+            f"Frequency selection: waveform auto-detection first; Input_Data!B16 is "
+            f"unavailable, so shared Settings fallback {fallback_frequency:g} Hz applies "
+            "if detection fails.",
+        )
     frequency_warning_lock = threading.Lock()
     frequency_warning_sent = False
 
@@ -839,7 +905,24 @@ def build_voltage_envelopes(
             first_warning = not frequency_warning_sent
             frequency_warning_sent = True
         if project_frequency is not None:
-            _log(log, f"Frequency auto-detection failed; using Input_Data!B16 {fallback_frequency:g} Hz: {context}")
+            if project_frequency_source == "project Settings override":
+                fallback_message = (
+                    f"using manual project fallback {fallback_frequency:g} Hz from Settings"
+                )
+            elif project_frequency_source == "shared Settings fallback":
+                fallback_message = (
+                    f"using shared Settings fallback {fallback_frequency:g} Hz"
+                )
+            elif project_frequency_source == "Input_Data!B16":
+                fallback_message = (
+                    f"using project fallback {fallback_frequency:g} Hz from Input_Data!B16"
+                )
+            else:
+                fallback_message = f"using configured project fallback {fallback_frequency:g} Hz"
+            _log(
+                log,
+                f"Frequency auto-detection failed; {fallback_message}: {context}",
+            )
             return
         if first_warning:
             _log(
@@ -847,7 +930,11 @@ def build_voltage_envelopes(
                 f"{FREQUENCY_FALLBACK_MESSAGE_PREFIX}{project_root.name}|{fallback_frequency:g}|{context}",
             )
         else:
-            _log(log, f"Frequency auto-detection failed; using fallback {fallback_frequency:g} Hz: {context}")
+            _log(
+                log,
+                f"Frequency auto-detection failed; using shared Settings fallback "
+                f"{fallback_frequency:g} Hz: {context}",
+            )
 
     chart_size = {
         "width": normalize_positive_float(envelope_chart_width, DEFAULT_ENVELOPE_CHART_WIDTH),
@@ -878,15 +965,26 @@ def build_voltage_envelopes(
     sustained_summary_outputs: list[Path] = []
 
     selected_scopes = list(scopes)
-    inf_inventory = _inf_inventory(case_root, exclusion_matcher)
+    inf_inventory = _inf_inventory(
+        case_root,
+        exclusion_matcher,
+        pni_case_mode=pni_case_mode,
+    )
     if not incremental_cache_enabled:
         cache_inf_inventory: list[Path] = []
     elif any(not rule.bus for rule in exclusion_matcher.rules):
-        cache_inf_inventory = _inf_inventory(case_root)
+        cache_inf_inventory = _inf_inventory(
+            case_root,
+            pni_case_mode=pni_case_mode,
+        )
     else:
         cache_inf_inventory = inf_inventory
     scope_inf_paths = {
-        scope.folder: _selected_inf_paths(inf_inventory, scope)
+        scope.folder: (
+            _selected_inf_paths(inf_inventory, scope, pni_case_mode=True)
+            if pni_case_mode
+            else _selected_inf_paths(inf_inventory, scope)
+        )
         for scope in selected_scopes
     }
     for scope in selected_scopes:
@@ -935,6 +1033,7 @@ def build_voltage_envelopes(
         "time_step": time_step,
         "time_end": time_end,
         "fallback_frequency": fallback_frequency,
+        "pni_case_mode": bool(pni_case_mode),
         "high_voltage_limit_factor": limit_factor,
         "nonconv_cb_iip_limit": cb_iip_limit,
         "nonconv_cb_iir_limit": cb_iir_limit,
@@ -961,6 +1060,8 @@ def build_voltage_envelopes(
         "chart_top_left_cell": envelope_chart_top_left_cell,
         "chart_size": chart_size,
     }
+    if create_dashboard_csvs:
+        presentation_settings["dashboard_csvs_enabled"] = True
 
     manifest_payload = {
         "version": ENVELOPE_MANIFEST_VERSION,
@@ -1027,6 +1128,7 @@ def build_voltage_envelopes(
                 envelope_chart_top_left_cell,
                 chart_size,
                 build_charts,
+                bool(create_dashboard_csvs),
                 log,
                 check_cancel,
                 calculation_signature,
@@ -1065,6 +1167,7 @@ def build_voltage_envelopes(
                     sustained_worker_settings,
                     sustained_limits_by_voltage.get(voltage_key),
                     project_frequency or fallback_frequency,
+                    pni_case_mode,
                 )
                 run_data_cache_signatures[voltage_key] = run_signature
                 voltage_cache: dict[Path, envelope_data_cache.RunData] = {}
@@ -1098,6 +1201,9 @@ def build_voltage_envelopes(
     sustained_results: dict[tuple[str, str], sustained_sdpf.SustainedSDPFResult | None] = {}
     sustained_observations: dict[tuple[str, str], list[sustained_sdpf.SustainedSDPFResult]] = {}
     sustained_signature_inputs: dict[tuple[str, str], dict[str, Any]] = {}
+    dashboard_csv_fragments: list[tuple[str, str, Path, int]] = []
+    dashboard_csv_outputs: list[Path] = []
+    dashboard_csv_temp_dir: Path | None = None
     _log(
         log,
         "Envelope worker plan: "
@@ -1158,29 +1264,51 @@ def build_voltage_envelopes(
                 else None
             ),
             progress=voltage_progress,
+            dashboard_csv_temp_dir=dashboard_csv_temp_dir,
+            pni_case_mode=pni_case_mode,
         )
 
     cache_updates_by_voltage: dict[str, dict[Path, envelope_data_cache.RunData]] = {}
-    with ProcessPoolExecutor(max_workers=total_workers) as executor:
-        if len(voltage_keys) > 1:
-            with ThreadPoolExecutor(max_workers=min(len(voltage_keys), 3)) as voltage_executor:
-                voltage_futures = {
-                    voltage_key: voltage_executor.submit(build_voltage, voltage_key)
-                    for voltage_key in voltage_keys
-                }
-                voltage_results = [voltage_futures[voltage_key].result() for voltage_key in voltage_keys]
-        else:
-            voltage_results = [build_voltage(voltage_key) for voltage_key in voltage_keys]
+    with ExitStack() as build_stack:
+        if create_dashboard_csvs:
+            dashboard_csv_temp_dir = Path(
+                build_stack.enter_context(
+                    tempfile.TemporaryDirectory(prefix="pscad-envelope-dashboard-")
+                )
+            )
+        with ProcessPoolExecutor(max_workers=total_workers) as executor:
+            if len(voltage_keys) > 1:
+                with ThreadPoolExecutor(max_workers=min(len(voltage_keys), 3)) as voltage_executor:
+                    voltage_futures = {
+                        voltage_key: voltage_executor.submit(build_voltage, voltage_key)
+                        for voltage_key in voltage_keys
+                    }
+                    voltage_results = [
+                        voltage_futures[voltage_key].result()
+                        for voltage_key in voltage_keys
+                    ]
+            else:
+                voltage_results = [build_voltage(voltage_key) for voltage_key in voltage_keys]
 
-        for voltage_key, result in zip(voltage_keys, voltage_results):
-            chart_inputs.extend(result.chart_inputs)
-            data_outputs.extend(result.data_outputs)
-            resonance_results.extend(result.resonance_results)
-            sustained_results.update(result.sustained_results)
-            sustained_observations.update(result.sustained_observations)
-            sustained_signature_inputs.update(result.sustained_signature_inputs)
-            if result.cache_updates:
-                cache_updates_by_voltage[voltage_key] = result.cache_updates
+            for voltage_key, result in zip(voltage_keys, voltage_results):
+                chart_inputs.extend(result.chart_inputs)
+                data_outputs.extend(result.data_outputs)
+                resonance_results.extend(result.resonance_results)
+                sustained_results.update(result.sustained_results)
+                sustained_observations.update(result.sustained_observations)
+                sustained_signature_inputs.update(result.sustained_signature_inputs)
+                dashboard_csv_fragments.extend(result.dashboard_csv_fragments)
+                if result.cache_updates:
+                    cache_updates_by_voltage[voltage_key] = result.cache_updates
+
+        if dashboard_csv_temp_dir is not None:
+            dashboard_csv_outputs = _write_dashboard_csv_outputs(
+                project_root,
+                selected_scopes,
+                dashboard_csv_fragments,
+                log,
+                check_cancel,
+            )
 
     if progress is not None:
         progress(90, 100, f"Envelope calculations complete: {project_root.name}")
@@ -1343,6 +1471,7 @@ def build_voltage_envelopes(
         *data_outputs,
         *resonance_workbooks,
         *(combined_path for _voltage, _envelope_path, combined_path in chart_inputs),
+        *dashboard_csv_outputs,
     ]
     artifacts = {
         "result_outputs": [
@@ -1354,6 +1483,10 @@ def build_voltage_envelopes(
         "sustained_summary_outputs": [
             _relative_project_path(project_root, path)
             for path in sustained_summary_outputs
+        ],
+        "dashboard_csv_outputs": [
+            _relative_project_path(project_root, path)
+            for path in dashboard_csv_outputs
         ],
         "resonance_workbooks": [
             _relative_project_path(project_root, path)
@@ -1379,6 +1512,7 @@ def build_voltage_envelopes(
             *result_outputs,
             *data_outputs,
             *resonance_workbooks,
+            *dashboard_csv_outputs,
         ],
         presentation_outputs=[combined_path for _v, _e, combined_path in chart_inputs],
     )
@@ -1470,6 +1604,8 @@ def _build_voltage_workbooks(
     sustained_source_files_by_scope: dict[str, list[dict[str, Any]]] | None = None,
     cached_run_data: Mapping[Path, envelope_data_cache.RunData] | None = None,
     progress: ProgressFn | None = None,
+    dashboard_csv_temp_dir: Path | None = None,
+    pni_case_mode: bool = False,
 ) -> _VoltageBuildResult:
     started = time.perf_counter()
     _cancel(check_cancel)
@@ -1529,6 +1665,7 @@ def _build_voltage_workbooks(
             sustained_frequency=sustained_frequency,
             retain_high_voltage_buses=True,
             progress=read_progress,
+            pni_case_mode=pni_case_mode,
         )
         raw_run_data = {**cached_run_data, **fresh_run_data}
         run_data = _filter_cached_run_data(
@@ -1536,6 +1673,7 @@ def _build_voltage_workbooks(
             voltage_key,
             exclusion_matcher,
             high_voltage_include_overrides,
+            pni_case_mode=pni_case_mode,
         )
     else:
         fresh_run_data = _read_voltage_runs(
@@ -1560,6 +1698,7 @@ def _build_voltage_workbooks(
             sustained_limits=sustained_limits,
             sustained_frequency=sustained_frequency,
             progress=read_progress,
+            pni_case_mode=pni_case_mode,
         )
         run_data = fresh_run_data
     _log(log, f"Envelope source read finished: {voltage_key} kV | {_elapsed(read_started)}")
@@ -1568,6 +1707,7 @@ def _build_voltage_workbooks(
 
     chart_inputs: list[tuple[str, Path, Path]] = []
     data_outputs: list[Path] = []
+    dashboard_csv_fragments: list[tuple[str, str, Path, int]] = []
     resonance_results: list[resonance_checks.ResonanceResult] = []
     sustained_results: dict[tuple[str, str], sustained_sdpf.SustainedSDPFResult | None] = {}
     sustained_observations: dict[tuple[str, str], list[sustained_sdpf.SustainedSDPFResult]] = {}
@@ -1589,6 +1729,18 @@ def _build_voltage_workbooks(
         scope_started = time.perf_counter()
         _log(log, f"Envelope merge started: {scope.folder} | {voltage_key} kV | {len(inf_paths)} runs")
         entries, high_voltage, sustained_rows = _entries_for_inf_paths(inf_paths, run_data)
+        if dashboard_csv_temp_dir is not None:
+            dashboard_csv_fragments.extend(
+                _write_dashboard_csv_fragments(
+                    dashboard_csv_temp_dir,
+                    voltage_key,
+                    scope.folder,
+                    entries,
+                    df_stat,
+                    time_step,
+                    check_cancel,
+                )
+            )
         if resonance_settings.enabled:
             records = []
             for voltage_type in resonance_checks.VOLTAGE_TYPES:
@@ -1619,6 +1771,7 @@ def _build_voltage_workbooks(
                 sustained_frequency,
                 exclusion_matcher,
                 high_voltage_include_overrides,
+                pni_case_mode=pni_case_mode,
                 source_files=(sustained_source_files_by_scope or {}).get(scope.folder),
             )
             sustained_candidates = _sustained_results_for_scope(
@@ -1647,6 +1800,7 @@ def _build_voltage_workbooks(
             voltage_key,
             inf_paths,
             df_stat,
+            pni_case_mode=pni_case_mode,
             available_keys={
                 key
                 for inf_path in inf_paths
@@ -1654,7 +1808,12 @@ def _build_voltage_workbooks(
                 for descriptor in inf_descriptor_cache[inf_path]
                 if descriptor.Group.startswith(bus_prefix)
                 and "p_" in descriptor.Description
-                for case, run in [case_run_from_inf_path(inf_path)]
+                for case, run in [
+                    case_run_from_inf_path(
+                        inf_path,
+                        pni_case_mode=pni_case_mode,
+                    )
+                ]
                 if (
                     key := _high_voltage_key(
                         voltage_key,
@@ -1692,7 +1851,161 @@ def _build_voltage_workbooks(
         sustained_observations=sustained_observations,
         sustained_signature_inputs=sustained_signature_inputs,
         cache_updates=fresh_run_data if cache_enabled else {},
+        dashboard_csv_fragments=dashboard_csv_fragments,
     )
+
+
+def _dashboard_case_name(run_key: object) -> str:
+    value = str(run_key)
+    case, separator, run = value.rpartition("-")
+    return case if separator and run.isdigit() else value
+
+
+def _dashboard_envelope(
+    source_dfs: list[pd.DataFrame],
+    df_stat: pd.DataFrame,
+    time_step: float,
+) -> pd.DataFrame:
+    merged = _final_envelope(source_dfs, df_stat, time_step)
+    if merged.empty:
+        return pd.DataFrame(columns=DASHBOARD_ENVELOPE_HEADERS)
+    dashboard = merged[
+        [
+            "Time (s)",
+            "Max_A", "Max_B", "Max_C",
+            "MM_name_A", "MM_name_B", "MM_name_C",
+            "Max_all", "Case_all", "Run_all", "Fault_type_all", "MM_name_all",
+        ]
+    ].copy()
+    dashboard.rename(
+        columns={
+            "Case_all": "Case",
+            "Run_all": "Run",
+            "Fault_type_all": "Fault_type",
+        },
+        inplace=True,
+    )
+    return dashboard[DASHBOARD_ENVELOPE_HEADERS]
+
+
+def _write_dashboard_csv_fragments(
+    temp_dir: Path,
+    voltage_key: str,
+    scope_folder: str,
+    entries: list[tuple[str, pd.DataFrame]],
+    df_stat: pd.DataFrame,
+    time_step: float,
+    check_cancel: CancelFn | None,
+) -> list[tuple[str, str, Path, int]]:
+    grouped: dict[str, dict[tuple[str, str], list[pd.DataFrame]]] = {
+        "LGp": {},
+        "LLp": {},
+    }
+    for measurement, frame in entries:
+        if measurement not in grouped or frame.empty:
+            continue
+        if not {"Case", "MM_name"} <= set(frame.columns):
+            continue
+        case = _dashboard_case_name(frame["Case"].iloc[0])
+        bus = str(frame["MM_name"].iloc[0]).strip()
+        if not case or not bus or bus.casefold() == "nan":
+            continue
+        grouped[measurement].setdefault((case, bus), []).append(frame)
+
+    fragments: list[tuple[str, str, Path, int]] = []
+    for measurement, case_bus_sources in grouped.items():
+        _cancel(check_cancel)
+        key = f"{scope_folder}\0{voltage_key}\0{measurement}".encode("utf-8")
+        token = hashlib.blake2b(key, digest_size=12).hexdigest()
+        fragment_path = temp_dir / f"{token}.csv"
+        wrote_rows = 0
+        wrote_header = False
+        with fragment_path.open("w", encoding="utf-8", newline="") as stream:
+            for source_dfs in case_bus_sources.values():
+                _cancel(check_cancel)
+                envelope = _dashboard_envelope(source_dfs, df_stat, time_step)
+                if envelope.empty:
+                    continue
+                envelope.to_csv(stream, index=False, header=not wrote_header)
+                wrote_header = True
+                wrote_rows += len(envelope)
+            if not wrote_header:
+                pd.DataFrame(columns=DASHBOARD_ENVELOPE_HEADERS).to_csv(
+                    stream, index=False
+                )
+        fragments.append((scope_folder, measurement, fragment_path, wrote_rows))
+    return fragments
+
+
+def _copy_dashboard_csv_fragment(
+    source_path: Path,
+    destination,
+    check_cancel: CancelFn | None,
+) -> None:
+    with source_path.open("rb") as source:
+        source.readline()
+        while True:
+            _cancel(check_cancel)
+            chunk = source.read(1024 * 1024)
+            if not chunk:
+                break
+            destination.write(chunk)
+
+
+def _write_dashboard_csv_outputs(
+    project_root: Path,
+    scopes: list[ScopeEntry],
+    fragments: list[tuple[str, str, Path, int]],
+    log: LogFn | None,
+    check_cancel: CancelFn | None,
+) -> list[Path]:
+    fragments_by_scope_measurement: dict[tuple[str, str], list[tuple[Path, int]]] = {}
+    for scope_folder, measurement, path, row_count in fragments:
+        fragments_by_scope_measurement.setdefault(
+            (scope_folder, measurement), []
+        ).append((path, row_count))
+
+    outputs: list[Path] = []
+    for scope in scopes:
+        output_dir = project_root / "Dashboards" / "Envelope" / scope.folder
+        output_dir.mkdir(parents=True, exist_ok=True)
+        staged: list[tuple[Path, Path, int]] = []
+        try:
+            for measurement in ("LGp", "LLp"):
+                _cancel(check_cancel)
+                output_path = output_dir / f"{measurement}.csv"
+                source_fragments = fragments_by_scope_measurement.get(
+                    (scope.folder, measurement), []
+                )
+                row_count = sum(rows for _path, rows in source_fragments)
+                with tempfile.NamedTemporaryFile(
+                    mode="w+b",
+                    prefix=f".{measurement}.",
+                    suffix=".tmp",
+                    dir=output_dir,
+                    delete=False,
+                ) as stream:
+                    temp_path = Path(stream.name)
+                    staged.append((temp_path, output_path, row_count))
+                    header = ",".join(DASHBOARD_ENVELOPE_HEADERS) + "\n"
+                    stream.write(header.encode("utf-8"))
+                    for fragment_path, _rows in source_fragments:
+                        _copy_dashboard_csv_fragment(
+                            fragment_path, stream, check_cancel
+                        )
+
+            for temp_path, output_path, row_count in staged:
+                os.replace(temp_path, output_path)
+                outputs.append(output_path)
+                _log(
+                    log,
+                    f"Envelope dashboard CSV saved: {scope.folder} | "
+                    f"{output_path.name} | rows={row_count}",
+                )
+        finally:
+            for temp_path, _output_path, _row_count in staged:
+                temp_path.unlink(missing_ok=True)
+    return outputs
 
 
 def _sustained_results_for_scope(
@@ -1705,15 +2018,7 @@ def _sustained_results_for_scope(
     signature: str,
     required_cycles: int,
 ) -> list[sustained_sdpf.SustainedSDPFResult]:
-    fault_types: dict[tuple[str, int], str] = {}
-    if not df_stat.empty and {"Case", "Run#", "Fault_type"} <= set(df_stat.columns):
-        for _, row in df_stat[["Case", "Run#", "Fault_type"]].iterrows():
-            try:
-                case_key = str(row["Case"])
-                run_key = int(float(row["Run#"]))
-                fault_types[(case_key, run_key)] = str(row["Fault_type"] or "")
-            except (TypeError, ValueError):
-                continue
+    fault_types = _fault_types_by_case_run(df_stat)
 
     grouped: dict[tuple[str, int, str], list[sustained_sdpf.PhaseStressResult]] = {}
     results: list[sustained_sdpf.SustainedSDPFResult] = []
@@ -1729,7 +2034,10 @@ def _sustained_results_for_scope(
                     worker_result,
                     scope_folder=scope_folder,
                     voltage=str(voltage),
-                    fault_type=fault_types.get((worker_result.case, worker_result.run), ""),
+                    fault_type=fault_types.get(
+                        (worker_result.case.strip().casefold(), worker_result.run),
+                        "",
+                    ),
                     signature=signature,
                 )
             )
@@ -1755,7 +2063,7 @@ def _sustained_results_for_scope(
             mm_name,
             phase_rows,
             duration_s,
-            fault_types.get((case, run), ""),
+            fault_types.get((case.strip().casefold(), run), ""),
             signature,
             cycle_coverage=required_cycles,
         )
@@ -1824,11 +2132,15 @@ def _sustained_signature(
     exclusion_matcher: ExclusionMatcher,
     high_voltage_include_overrides: set[tuple[str, str, int, str]],
     source_files: list[dict[str, Any]] | None = None,
+    pni_case_mode: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     case_names: list[str] = []
     for inf_path in inf_paths:
         try:
-            case_name, _run_number = case_run_from_inf_path(inf_path)
+            case_name, _run_number = case_run_from_inf_path(
+                inf_path,
+                pni_case_mode=pni_case_mode,
+            )
             if case_name not in case_names:
                 case_names.append(case_name)
         except ValueError:
@@ -1843,6 +2155,7 @@ def _sustained_signature(
         "version": sustained_sdpf.RESULT_VERSION,
         "scope": scope_folder,
         "voltage": str(voltage),
+        "pni_case_mode": bool(pni_case_mode),
         "settings": settings.to_mapping(),
         "frequency": frequency,
         "limits": limits.to_dict(),
@@ -1863,31 +2176,47 @@ def _sustained_signature(
     return sustained_sdpf.make_signature(signature_payload), inputs
 
 
-def _scope_text(path: Path) -> str:
+def _scope_text(path: Path, *, pni_case_mode: bool = False) -> str:
     try:
-        case, run = case_run_from_inf_path(path)
+        case, run = case_run_from_inf_path(
+            path,
+            pni_case_mode=pni_case_mode,
+        )
     except ValueError:
         case, run = path.stem, ""
     return f"{case} {run} {path.parent.name} {path}".casefold()
 
 
-def _path_matches_scope(path: Path, scope: ScopeEntry) -> bool:
+def _path_matches_scope(
+    path: Path,
+    scope: ScopeEntry,
+    *,
+    pni_case_mode: bool = False,
+) -> bool:
     if scope.mode == "full":
         return True
     tokens = [token.casefold() for token in scope.tokens]
-    matched = any(token in _scope_text(path) for token in tokens)
+    matched = any(
+        token in _scope_text(path, pni_case_mode=pni_case_mode)
+        for token in tokens
+    )
     return matched if scope.mode == "include" else not matched
 
 
 def _inf_inventory(
     case_root: Path,
     exclusion_matcher: ExclusionMatcher | None = None,
+    *,
+    pni_case_mode: bool = False,
 ) -> list[Path]:
     paths: list[Path] = []
     matcher = exclusion_matcher or ExclusionMatcher()
     for path in sorted(case_root.rglob("*.inf")):
         try:
-            case, run = case_run_from_inf_path(path)
+            case, run = case_run_from_inf_path(
+                path,
+                pni_case_mode=pni_case_mode,
+            )
         except ValueError:
             continue
         if matcher.excludes_run("", case, run):
@@ -1896,8 +2225,17 @@ def _inf_inventory(
     return paths
 
 
-def _selected_inf_paths(inf_inventory: Iterable[Path], scope: ScopeEntry) -> list[Path]:
-    return [path for path in inf_inventory if _path_matches_scope(path, scope)]
+def _selected_inf_paths(
+    inf_inventory: Iterable[Path],
+    scope: ScopeEntry,
+    *,
+    pni_case_mode: bool = False,
+) -> list[Path]:
+    return [
+        path
+        for path in inf_inventory
+        if _path_matches_scope(path, scope, pni_case_mode=pni_case_mode)
+    ]
 
 
 def _worker_count(item_count: int, configured: int) -> int:
@@ -1967,6 +2305,7 @@ def _read_voltage_runs(
     sustained_frequency: float | None = None,
     retain_high_voltage_buses: bool = False,
     progress: ProgressFn | None = None,
+    pni_case_mode: bool = False,
 ) -> dict[Path, envelope_data_cache.RunData]:
     limit = high_voltage_limit_factor * bus_um * math.sqrt(2)
     run_data: dict[Path, envelope_data_cache.RunData] = {}
@@ -1983,7 +2322,10 @@ def _read_voltage_runs(
         futures = {}
         for inf_path in inf_paths:
             _cancel(check_cancel)
-            case_name, run = case_run_from_inf_path(inf_path)
+            case_name, run = case_run_from_inf_path(
+                inf_path,
+                pni_case_mode=pni_case_mode,
+            )
             if exclusion_matcher.excludes_run(voltage_key, case_name, run):
                 run_data[inf_path] = ([], [])
                 continue
@@ -2012,6 +2354,7 @@ def _read_voltage_runs(
                     sustained_limits,
                     sustained_frequency,
                     retain_high_voltage_buses,
+                    pni_case_mode,
                 )
             else:
                 future = executor.submit(
@@ -2032,6 +2375,7 @@ def _read_voltage_runs(
                     sustained_limits=sustained_limits,
                     sustained_frequency=sustained_frequency,
                     retain_high_voltage_buses=retain_high_voltage_buses,
+                    pni_case_mode=pni_case_mode,
                 )
             futures[future] = inf_path
         completed = len(run_data)
@@ -2098,6 +2442,7 @@ def _read_run_entries_process(
     sustained_limits: sustained_sdpf.SDPFVoltageLimits | None = None,
     sustained_frequency: float | None = None,
     retain_high_voltage_buses: bool = False,
+    pni_case_mode: bool = False,
 ) -> tuple[
     list[tuple[str, pd.DataFrame | list[dict[str, Any]]]],
     list[dict[str, Any]],
@@ -2124,6 +2469,7 @@ def _read_run_entries_process(
         sustained_limits=sustained_limits,
         sustained_frequency=sustained_frequency,
         retain_high_voltage_buses=retain_high_voltage_buses,
+        pni_case_mode=pni_case_mode,
     )
     return entries, exclusions, fallback_contexts
 
@@ -2154,11 +2500,16 @@ def _filter_cached_run_data(
     voltage_key: str,
     exclusion_matcher: ExclusionMatcher,
     high_voltage_include_overrides: set[tuple[str, str, int, str]],
+    *,
+    pni_case_mode: bool = False,
 ) -> dict[Path, envelope_data_cache.RunData]:
     """Apply current project exclusions to source-independent cached results."""
     filtered: dict[Path, envelope_data_cache.RunData] = {}
     for inf_path, (entries, detected_high_voltage) in run_data.items():
-        case_name, run = case_run_from_inf_path(inf_path)
+        case_name, run = case_run_from_inf_path(
+            inf_path,
+            pni_case_mode=pni_case_mode,
+        )
         high_voltage: list[dict[str, Any]] = []
         for record in detected_high_voltage:
             bus = str(record.get("MM_name", ""))
@@ -2227,9 +2578,13 @@ def _read_run_entries(
     sustained_limits: sustained_sdpf.SDPFVoltageLimits | None = None,
     sustained_frequency: float | None = None,
     retain_high_voltage_buses: bool = False,
+    pni_case_mode: bool = False,
 ) -> envelope_data_cache.RunData:
     _cancel(check_cancel)
-    case_name, run = case_run_from_inf_path(inf_path)
+    case_name, run = case_run_from_inf_path(
+        inf_path,
+        pni_case_mode=pni_case_mode,
+    )
     if inf_descriptor_cache is None or inf_path not in inf_descriptor_cache:
         df_desc = _parse_inf(
             inf_path,
@@ -2714,7 +3069,7 @@ def _reduce_merge(source_dfs: list[pd.DataFrame], time_step: float = TIME_STEP) 
         output[max_col] = np.round(max_values, 1)
         output[f"MM_name_{suffix}"] = mm_matrix[row_indices, source_indices]
         selected_cases = pd.Series(case_matrix[row_indices, source_indices], dtype=object)
-        parts = selected_cases.astype(str).str.split("-", n=1, expand=True)
+        parts = selected_cases.astype(str).str.rsplit("-", n=1, expand=True)
         output[f"Case_{suffix}"] = parts[0].replace("nan", np.nan)
         run_columns[f"Run_{suffix}"] = pd.to_numeric(parts[1] if parts.shape[1] > 1 else np.nan, errors="coerce")
     for column, values in run_columns.items():
@@ -2727,17 +3082,19 @@ def _phase_suffixes(df: pd.DataFrame) -> list[str]:
 
 
 def _map_fault_types_phase(df: pd.DataFrame, df_stat: pd.DataFrame) -> pd.DataFrame:
-    if df_stat.empty:
-        for suffix in _phase_suffixes(df):
-            df[f"Fault_type_{suffix}"] = ""
-        return df
+    fault_types = _fault_types_by_case_run(df_stat)
     for suffix in _phase_suffixes(df):
         case_col = f"Case_{suffix}"
         run_col = f"Run_{suffix}"
         fault_col = f"Fault_type_{suffix}"
-        df_stat_phase = df_stat[["Case", "Run#", "Fault_type"]].copy()
-        df_stat_phase.columns = [case_col, run_col, fault_col]
-        df = df.merge(df_stat_phase, left_on=[case_col, run_col], right_on=[case_col, run_col], how="left")
+        case_values = df[case_col]
+        run_values = pd.to_numeric(df[run_col], errors="coerce")
+        df[fault_col] = [
+            fault_types.get((str(case).strip().casefold(), int(run)), np.nan)
+            if pd.notna(case) and pd.notna(run) and float(run).is_integer()
+            else np.nan
+            for case, run in zip(case_values, run_values)
+        ]
     return df
 
 
@@ -2763,8 +3120,32 @@ def _statistic_files(project_root: Path) -> list[Path]:
     return sorted((project_root / "Case_folder").rglob("Statistic*.out"))
 
 
-def _read_stat_file_legacy(path: Path) -> pd.DataFrame:
-    case_name = path.parent.name.split(".")[0]
+def _statistic_case_name(path: Path, pni_case_mode: bool) -> str:
+    if pni_case_mode:
+        case_name = pni_case_name_from_path(path)
+        if case_name:
+            return case_name
+    return path.parent.name.split(".")[0]
+
+
+def _read_stat_file_legacy(
+    path: Path,
+    pni_case_mode: bool = False,
+) -> pd.DataFrame:
+    case_name = _statistic_case_name(path, pni_case_mode)
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as handle:
+            first_line = _statistic_line_field(next(handle, ""))
+    except OSError:
+        first_line = ""
+    if "Run#" in first_line.split():
+        raw = pd.read_csv(path, header=0, sep=r"\s+", engine="python")
+        if "Run#" not in raw.columns:
+            return pd.DataFrame(columns=["Case", "Run#", "Fault_type"])
+        raw["Run#"] = pd.to_numeric(raw["Run#"], errors="coerce")
+        raw.dropna(subset=["Run#"], inplace=True)
+        raw.insert(0, "Case", case_name)
+        return _map_faults(raw)
     raw = pd.read_csv(path, skiprows=[0], header=None, sep=" +Output+ ", engine="python")
     raw.reset_index(drop=True, inplace=True)
     raw[0] = raw[0].str.replace("Run #", "Run#", regex=False)
@@ -2786,18 +3167,31 @@ def _statistic_line_field(line: str) -> str:
     return line.replace("Run #", "Run#")
 
 
-def _read_stat_file_numpy(path: Path) -> pd.DataFrame | None:
+def _read_stat_file_numpy(
+    path: Path,
+    pni_case_mode: bool = False,
+) -> pd.DataFrame | None:
     """Read a standard PSCAD statistic table through NumPy's text parser.
 
     ``None`` means that the file does not match the normal numeric table
     shape.  The caller then uses the legacy pandas parser, preserving support
     for older or unusual PSCAD output variants.
     """
-    case_name = path.parent.name.split(".")[0]
+    case_name = _statistic_case_name(path, pni_case_mode)
     try:
         with path.open("r") as handle:
-            next(handle, None)
-            header_line = next(handle, None)
+            first_line = next(handle, None)
+            if first_line is None:
+                return None
+            first_header = _statistic_line_field(first_line).split()
+            if (
+                len(set(first_header)) == len(first_header)
+                and "Run#" in first_header
+                and "Fault_type" in first_header
+            ):
+                header_line = first_line
+            else:
+                header_line = next(handle, None)
             if header_line is None:
                 return None
             header = _statistic_line_field(header_line).split()
@@ -2859,9 +3253,13 @@ def _read_stat_file_numpy(path: Path) -> pd.DataFrame | None:
     return _map_faults(df_stat)
 
 
-def _read_stat_file(path: Path) -> pd.DataFrame:
-    parsed = _read_stat_file_numpy(path)
-    return parsed if parsed is not None else _read_stat_file_legacy(path)
+def _read_stat_file(path: Path, pni_case_mode: bool = False) -> pd.DataFrame:
+    parsed = _read_stat_file_numpy(path, pni_case_mode)
+    return (
+        parsed
+        if parsed is not None
+        else _read_stat_file_legacy(path, pni_case_mode)
+    )
 
 
 def _statistic_worker_count(file_count: int) -> int:
@@ -2870,54 +3268,105 @@ def _statistic_worker_count(file_count: int) -> int:
     return max(1, min(MAX_STATISTIC_WORKERS, file_count, detected_logical_cpu_count()))
 
 
-def _read_stat_files(project_root: Path, log: LogFn | None = None) -> pd.DataFrame:
+def _read_stat_files(
+    project_root: Path,
+    log: LogFn | None = None,
+    pni_case_mode: bool = False,
+) -> pd.DataFrame:
     paths = _statistic_files(project_root)
     workers = _statistic_worker_count(len(paths))
     _log(log, f"Statistic parser plan: files={len(paths)}; workers={workers}")
     if workers == 1:
-        all_dfs = [_read_stat_file(path) for path in paths]
+        all_dfs = [_read_stat_file(path, pni_case_mode) for path in paths]
     else:
         with ProcessPoolExecutor(max_workers=workers) as executor:
-            all_dfs = list(executor.map(_read_stat_file, paths))
+            all_dfs = list(
+                executor.map(
+                    _read_stat_file,
+                    paths,
+                    [pni_case_mode] * len(paths),
+                )
+            )
     if not all_dfs:
         return pd.DataFrame(columns=["Case", "Run#", "Fault_type"])
-    return pd.concat(all_dfs, ignore_index=True)
+    result = pd.concat(all_dfs, ignore_index=True)
+    if pni_case_mode and {"Case", "Run#"} <= set(result.columns):
+        if "Fault_type" in result.columns:
+            fault_types = _fault_types_by_case_run(result)
+            for index, case, raw_run, raw_fault in result[
+                ["Case", "Run#", "Fault_type"]
+            ].itertuples(index=True, name=None):
+                if pd.notna(raw_fault) and str(raw_fault).strip().casefold() not in {"", "nan"}:
+                    continue
+                case_key = str(case).strip().casefold() if pd.notna(case) else ""
+                try:
+                    run_value = float(raw_run)
+                except (TypeError, ValueError):
+                    continue
+                if case_key and math.isfinite(run_value) and run_value.is_integer():
+                    replacement = fault_types.get((case_key, int(run_value)))
+                    if replacement:
+                        result.at[index, "Fault_type"] = replacement
+        return result.drop_duplicates(subset=["Case", "Run#"], keep="first")
+    return result
 
 
-def read_project_fault_types(project_root: str | Path) -> dict[int, str]:
-    """Read the project-wide Run -> Fault_type map from one Statistic file.
+def read_project_fault_types(
+    project_root: str | Path,
+    pni_case_mode: bool = False,
+) -> dict[tuple[str, int], str]:
+    """Read fault labels keyed by normalized logical case and run."""
+    frame = _read_stat_files(Path(project_root), pni_case_mode=pni_case_mode)
+    return {
+        key: fault_type
+        for key, fault_type in _fault_types_by_case_run(frame).items()
+        if fault_type and fault_type.casefold() != "nan"
+    }
 
-    PSCAD projects in this application use the same run/fault schedule in
-    every case.  The first valid statistic file is therefore sufficient for
-    project metadata; envelope calculations retain their existing full-table
-    reader where case-specific rows are required.
-    """
-    for path in _statistic_files(Path(project_root)):
+
+def _fault_types_by_case_run(
+    df_stat: pd.DataFrame,
+) -> dict[tuple[str, int], str]:
+    """Build a stable fault lookup keyed by case-insensitive logical case/run."""
+    required = {"Case", "Run#", "Fault_type"}
+    if df_stat.empty or not required <= set(df_stat.columns):
+        return {}
+    result: dict[tuple[str, int], str] = {}
+    for case, raw_run, raw_fault in df_stat[["Case", "Run#", "Fault_type"]].itertuples(
+        index=False,
+        name=None,
+    ):
+        if pd.isna(case) or pd.isna(raw_run) or pd.isna(raw_fault):
+            continue
+        case_key = str(case).strip().casefold()
+        if not case_key or case_key == "nan":
+            continue
         try:
-            frame = _read_stat_file(path)
-        except (OSError, UnicodeError, KeyError, ValueError, pd.errors.ParserError):
+            run_value = float(raw_run)
+        except (TypeError, ValueError):
             continue
-        if frame.empty or not {"Run#", "Fault_type"} <= set(frame.columns):
+        if not math.isfinite(run_value) or not run_value.is_integer():
             continue
-        result: dict[int, str] = {}
-        for row in frame[["Run#", "Fault_type"]].itertuples(index=False):
-            try:
-                run = int(row[0])
-            except (TypeError, ValueError):
-                continue
-            value = "" if row[1] is None else str(row[1]).strip()
-            if value and value.casefold() != "nan":
-                result[run] = value
-        if result:
-            return result
-    return {}
+        fault_type = str(raw_fault).strip()
+        if fault_type.casefold() == "nan":
+            continue
+        key = (case_key, int(run_value))
+        if key not in result or (not result[key] and fault_type):
+            result[key] = fault_type
+    return result
 
 
 def _map_faults(df: pd.DataFrame) -> pd.DataFrame:
-    replacement_dict = {0.0: "None", 11.0: "ABC", 1.0: "AG", 4.0: "ABG", 7.0: "ABCG", 8.0: "AB"}
     df = df.copy()
     if "Fault_type" in df.columns:
-        df["Fault_type"] = df["Fault_type"].replace(replacement_dict, regex=True)
+        def normalize(value):
+            if value is None or pd.isna(value):
+                return value
+            if isinstance(value, str) and not value.strip():
+                return value
+            return normalize_fault_label(value, no_fault_label="None")
+
+        df["Fault_type"] = df["Fault_type"].map(normalize)
     return df
 
 
@@ -2957,7 +3406,8 @@ def _find_non_convergent_cases(
     warnings: list[str] | None = None,
     worker_count: int | None = None,
     check_cancel: CancelFn | None = None,
-    fault_types_by_run: dict[int, str] | None = None,
+    fault_types_by_case_run: dict[tuple[str, int], str] | None = None,
+    pni_case_mode: bool = False,
 ) -> pd.DataFrame:
     paths = sorted(case_root.rglob("CB_*.out"))
     records: list[dict[str, Any]] = []
@@ -2966,7 +3416,13 @@ def _find_non_convergent_cases(
         workers = _worker_count(len(paths), worker_count)
         with ProcessPoolExecutor(max_workers=workers) as executor:
             futures = {
-                executor.submit(_read_non_convergent_file, path, cb_iip_limit, cb_iir_limit): path
+                executor.submit(
+                    _read_non_convergent_file,
+                    path,
+                    cb_iip_limit,
+                    cb_iir_limit,
+                    pni_case_mode,
+                ): path
                 for path in paths
             }
             for future in as_completed(futures):
@@ -2975,7 +3431,12 @@ def _find_non_convergent_cases(
     else:
         for path in paths:
             _cancel(check_cancel)
-            results[path] = _read_non_convergent_file(path, cb_iip_limit, cb_iir_limit)
+            results[path] = _read_non_convergent_file(
+                path,
+                cb_iip_limit,
+                cb_iir_limit,
+                pni_case_mode,
+            )
 
     for path in paths:
         _cancel(check_cancel)
@@ -2986,14 +3447,17 @@ def _find_non_convergent_cases(
     if not records:
         return pd.DataFrame(columns=NONCONV_COLUMNS)
     df_nonconv = pd.DataFrame(records).drop_duplicates()
-    if fault_types_by_run is None:
+    if fault_types_by_case_run is None:
         df_nonconv = _map_exclusion_fault_types(df_nonconv, df_stat, NONCONV_COLUMNS)
     else:
-        df_nonconv["Fault_type"] = (
-            pd.to_numeric(df_nonconv["Run"], errors="coerce")
-            .map(fault_types_by_run)
-            .fillna("")
-        )
+        cases = df_nonconv["Case"].fillna("").astype(str).str.strip().str.casefold()
+        runs = pd.to_numeric(df_nonconv["Run"], errors="coerce")
+        df_nonconv["Fault_type"] = [
+            fault_types_by_case_run.get((case, int(run)), "")
+            if case and pd.notna(run) and float(run).is_integer()
+            else ""
+            for case, run in zip(cases, runs)
+        ]
         for column in NONCONV_COLUMNS:
             if column not in df_nonconv.columns:
                 df_nonconv[column] = ""
@@ -3004,7 +3468,8 @@ def find_non_convergent_cases_for_project(
     project_root: str | Path,
     cb_iip_limit: float | None = None,
     cb_iir_limit: float | None = None,
-    fault_types_by_run: dict[int, str] | None = None,
+    fault_types_by_case_run: dict[tuple[str, int], str] | None = None,
+    pni_case_mode: bool = False,
 ) -> tuple[list[dict[str, Any]], list[str]]:
     root = Path(project_root)
     case_root = root / "Case_folder"
@@ -3012,8 +3477,8 @@ def find_non_convergent_cases_for_project(
         return [], []
     warnings: list[str] = []
     df_stat = (
-        _read_stat_files(root)
-        if fault_types_by_run is None
+        _read_stat_files(root, pni_case_mode=pni_case_mode)
+        if fault_types_by_case_run is None
         else pd.DataFrame(columns=["Case", "Run#", "Fault_type"])
     )
     df_nonconv = _find_non_convergent_cases(
@@ -3022,7 +3487,8 @@ def find_non_convergent_cases_for_project(
         normalize_positive_float(cb_iip_limit, NONCONV_CB_IIP_LIMIT),
         normalize_positive_float(cb_iir_limit, NONCONV_CB_IIR_LIMIT),
         warnings=warnings,
-        fault_types_by_run=fault_types_by_run,
+        fault_types_by_case_run=fault_types_by_case_run,
+        pni_case_mode=pni_case_mode,
     )
     records = df_nonconv.astype(object).where(pd.notna(df_nonconv), "").to_dict("records")
     return records, warnings
@@ -3032,8 +3498,11 @@ def _read_non_convergent_file(
     path: Path,
     cb_iip_limit: float = NONCONV_CB_IIP_LIMIT,
     cb_iir_limit: float = NONCONV_CB_IIR_LIMIT,
+    pni_case_mode: bool = False,
 ) -> tuple[list[dict[str, Any]], str | None]:
-    case_name = path.parent.name.split(".")[0]
+    case_name = (
+        pni_case_name_from_path(path) if pni_case_mode else None
+    ) or path.parent.name.split(".")[0]
     source = path.stem.replace("_01_0001", "")
     records: list[dict[str, Any]] = []
     df_summary, warning = _read_cb_summary(path)
@@ -3090,6 +3559,8 @@ def _high_voltage_exclusion_dataframe(
     inf_paths: list[Path],
     df_stat: pd.DataFrame,
     available_keys: set[tuple[str, str, int, str]] | None = None,
+    *,
+    pni_case_mode: bool = False,
 ) -> pd.DataFrame:
     """Build the original detailed HV sheet and retain applied log-only rows."""
     actual_rows = [dict(row) for row in detected_rows]
@@ -3109,7 +3580,12 @@ def _high_voltage_exclusion_dataframe(
     scope_runs = {
         (case.casefold(), run)
         for inf_path in inf_paths
-        for case, run in [case_run_from_inf_path(inf_path)]
+        for case, run in [
+            case_run_from_inf_path(
+                inf_path,
+                pni_case_mode=pni_case_mode,
+            )
+        ]
     }
     normalized_voltage = normalize_voltage(voltage_key)
     for proposal in proposals:
@@ -3149,8 +3625,15 @@ def _map_exclusion_fault_types(df: pd.DataFrame, df_stat: pd.DataFrame, columns:
     df = df.copy()
     df["Run"] = pd.to_numeric(df["Run"], errors="coerce")
     if not df_stat.empty:
-        df = df.merge(df_stat[["Case", "Run#", "Fault_type"]], left_on=["Case", "Run"], right_on=["Case", "Run#"], how="left")
-        df.drop(columns=["Run#"], inplace=True)
+        fault_types = _fault_types_by_case_run(df_stat)
+        cases = df["Case"].fillna("").astype(str).str.strip().str.casefold()
+        runs = pd.to_numeric(df["Run"], errors="coerce")
+        df["Fault_type"] = [
+            fault_types.get((case, int(run)), np.nan)
+            if case and pd.notna(run) and float(run).is_integer()
+            else np.nan
+            for case, run in zip(cases, runs)
+        ]
     elif "Fault_type" not in df.columns:
         df["Fault_type"] = ""
     df["Run"] = df["Run"].astype("Int64")

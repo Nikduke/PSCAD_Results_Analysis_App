@@ -38,7 +38,13 @@ from results_analysis_app.models import (
     ProjectEntry,
     ScopeEntry,
 )
-from results_analysis_app.project_config import is_number, load_voltage_configs
+from results_analysis_app.project_config import (
+    canonical_voltage_key,
+    is_number,
+    load_project_timing,
+    load_voltage_configs,
+    normalize_voltage_um_overrides,
+)
 from results_analysis_app.styles import (
     apply_choice_button_style,
     apply_run_button_style,
@@ -54,6 +60,77 @@ USER_ROLE_PATH = QtCore.Qt.ItemDataRole.UserRole
 USER_ROLE_SCOPE_FOLDER = QtCore.Qt.ItemDataRole.UserRole + 1
 USER_ROLE_FIGURE_ID = QtCore.Qt.ItemDataRole.UserRole + 2
 USER_ROLE_RMS_SWITCHING_TIME = QtCore.Qt.ItemDataRole.UserRole + 3
+
+
+class _CtrlSelectableCheckBox(QtWidgets.QCheckBox):
+    """A check indicator with the plotting app's click/Ctrl+click behavior."""
+
+    selection_requested = QtCore.Signal(object, bool)
+
+    def __init__(self, text: str, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self._control_pressed = False
+
+    def mousePressEvent(self, event: QtGui.QMouseEvent) -> None:  # noqa: N802 - Qt override name
+        self._control_pressed = bool(
+            event.modifiers() & QtCore.Qt.KeyboardModifier.ControlModifier
+        )
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event: QtGui.QMouseEvent) -> None:  # noqa: N802 - Qt override name
+        self._control_pressed = bool(
+            event.modifiers() & QtCore.Qt.KeyboardModifier.ControlModifier
+        )
+        super().mouseReleaseEvent(event)
+        self._control_pressed = False
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:  # noqa: N802 - Qt override name
+        self._control_pressed = bool(
+            event.modifiers() & QtCore.Qt.KeyboardModifier.ControlModifier
+        )
+        super().keyPressEvent(event)
+
+    def keyReleaseEvent(self, event: QtGui.QKeyEvent) -> None:  # noqa: N802 - Qt override name
+        self._control_pressed = bool(
+            event.modifiers() & QtCore.Qt.KeyboardModifier.ControlModifier
+        )
+        super().keyReleaseEvent(event)
+        self._control_pressed = False
+
+    def nextCheckState(self) -> None:  # noqa: N802 - Qt override name
+        self.selection_requested.emit(self, self._control_pressed)
+
+
+class _RMSCheckListDelegate(QtWidgets.QStyledItemDelegate):
+    """Route switching-time clicks through exclusive/Ctrl-toggle selection."""
+
+    selection_requested = QtCore.Signal(int, bool)
+
+    def editorEvent(
+        self,
+        event: QtCore.QEvent,
+        model: QtCore.QAbstractItemModel,
+        option: QtWidgets.QStyleOptionViewItem,
+        index: QtCore.QModelIndex,
+    ) -> bool:  # noqa: N802 - Qt override name
+        if (
+            event.type() == QtCore.QEvent.Type.MouseButtonRelease
+            and isinstance(event, QtGui.QMouseEvent)
+            and event.button() == QtCore.Qt.MouseButton.LeftButton
+        ):
+            additive = bool(
+                event.modifiers() & QtCore.Qt.KeyboardModifier.ControlModifier
+            )
+            self.selection_requested.emit(index.row(), additive)
+            return True
+        if (
+            event.type() == QtCore.QEvent.Type.KeyPress
+            and isinstance(event, QtGui.QKeyEvent)
+            and event.key() == QtCore.Qt.Key.Key_Space
+        ):
+            self.selection_requested.emit(index.row(), True)
+            return True
+        return super().editorEvent(event, model, option, index)
 
 
 class _VoltagePopupContent(QtWidgets.QWidget):
@@ -121,6 +198,7 @@ class _RMSPopupContent(QtWidgets.QWidget):
         quantity_checks: Iterable[QtWidgets.QCheckBox],
         real_rms_check: QtWidgets.QCheckBox | None,
         element_checks: Iterable[QtWidgets.QCheckBox],
+        switching_time_all_check: QtWidgets.QCheckBox | None = None,
         switching_time_list: QtWidgets.QListWidget | None = None,
         switching_time_start_edit: QtWidgets.QLineEdit | None = None,
         switching_time_end_edit: QtWidgets.QLineEdit | None = None,
@@ -130,6 +208,7 @@ class _RMSPopupContent(QtWidgets.QWidget):
         self.quantity_checks = list(quantity_checks)
         self.real_rms_check = real_rms_check
         self.element_checks = list(element_checks)
+        self.switching_time_all_check = switching_time_all_check
         self.switching_time_list = switching_time_list
         self.switching_time_start_edit = switching_time_start_edit
         self.switching_time_end_edit = switching_time_end_edit
@@ -184,6 +263,8 @@ class _RMSPopupContent(QtWidgets.QWidget):
         switching_label.setStyleSheet("font-weight: 600;")
         switching_column.addWidget(switching_label)
         if self.switching_time_list is not None:
+            if self.switching_time_all_check is not None:
+                switching_column.addWidget(self.switching_time_all_check)
             switching_column.addWidget(self.switching_time_list)
         elif self.switching_time_start_edit is not None and self.switching_time_end_edit is not None:
             form = QtWidgets.QFormLayout()
@@ -303,18 +384,6 @@ def _group_high_voltage_proposals(
         values["sources"].add(source)
         values["excluded"] = values["excluded"] or proposal.excluded
     return grouped
-
-
-def _fault_types_by_case_run_for_scan(
-    scan: scanner.ProjectScan,
-) -> dict[tuple[str, int], str]:
-    if not scan.fault_types_by_run:
-        return {}
-    return {
-        (case.name.casefold(), run): fault_type
-        for case in scan.case_infos
-        for run, fault_type in scan.fault_types_by_run.items()
-    }
 
 
 def _select_project_directories(
@@ -544,14 +613,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.settings_button.clicked.connect(self.open_settings_dialog)
         project_layout.addWidget(self.settings_button)
 
-        self.reset_layout_button = QtWidgets.QPushButton("Reset layout", self.project_controls_group)
-        self.reset_layout_button.setToolTip("Restore the default workspace splitter positions.")
-        apply_secondary_button_style(self.reset_layout_button)
-        self.reset_layout_button.clicked.connect(self.reset_splitter_layout)
-        project_layout.addWidget(self.reset_layout_button)
-
         project_layout.addSpacing(12)
-        self.voltage_checks: dict[str, QtWidgets.QCheckBox] = {}
+        self.voltage_checks: dict[str, _CtrlSelectableCheckBox] = {}
         self.all_voltages_check: QtWidgets.QCheckBox | None = None
         self.voltage_button = QtWidgets.QPushButton("Voltages", self.project_controls_group)
         self.voltage_button.setMinimumWidth(96)
@@ -591,6 +654,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.rms_real_checkbox: QtWidgets.QCheckBox | None = None
         self.rms_element_checks: dict[str, QtWidgets.QCheckBox] = {}
         self.rms_switching_time_list: QtWidgets.QListWidget | None = None
+        self.rms_switching_time_all_check: QtWidgets.QCheckBox | None = None
         self.rms_switching_time_mode = rms_analysis.RMS_SWITCHING_TIME_MODE_ALL
         self.rms_switching_time_start_edit: QtWidgets.QLineEdit | None = None
         self.rms_switching_time_end_edit: QtWidgets.QLineEdit | None = None
@@ -1138,9 +1202,13 @@ class MainWindow(QtWidgets.QMainWindow):
             self.all_voltages_check.stateChanged.connect(self._on_all_voltages_changed)
             self.voltage_checks = {}
             for voltage in options:
-                check = QtWidgets.QCheckBox(voltage)
+                check = _CtrlSelectableCheckBox(voltage)
                 check.setChecked(voltage in selected_values)
+                check.selection_requested.connect(self._on_voltage_selection_requested)
                 check.toggled.connect(self._on_global_selection_changed)
+                check.setToolTip(
+                    "Click to select only this voltage; hold Ctrl while clicking to add or remove it."
+                )
                 self.voltage_checks[voltage] = check
             self.voltage_popup_content = _VoltagePopupContent(
                 self.all_voltages_check,
@@ -1263,6 +1331,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.rms_real_checkbox = None
         self.rms_element_checks = {}
         self.rms_switching_time_list = None
+        self.rms_switching_time_all_check = None
         self.rms_switching_time_mode = rms_analysis.RMS_SWITCHING_TIME_MODE_ALL
         self.rms_switching_time_start_edit = None
         self.rms_switching_time_end_edit = None
@@ -1340,6 +1409,7 @@ class MainWindow(QtWidgets.QMainWindow):
             check = QtWidgets.QCheckBox(element)
             check.toggled.connect(self._on_global_selection_changed)
             self.rms_element_checks[element] = check
+        switching_time_all_check: QtWidgets.QCheckBox | None = None
         switching_time_list: QtWidgets.QListWidget | None = None
         if mode == rms_analysis.RMS_SWITCHING_TIME_MODE_DISCRETE:
             persisted_mode = parsed_settings["switching_time_mode"]
@@ -1353,29 +1423,44 @@ class MainWindow(QtWidgets.QMainWindow):
                 switching_time_list = QtWidgets.QListWidget()
                 switching_time_list.setObjectName("rmsSwitchingTimeList")
                 switching_time_list.setSelectionMode(
-                    QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
-                )
-                switching_time_list.setSelectionBehavior(
-                    QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows
+                    QtWidgets.QAbstractItemView.SelectionMode.NoSelection
                 )
                 switching_time_list.setAlternatingRowColors(True)
                 switching_time_list.setToolTip(
-                    "Click to select one switching time; hold Ctrl while clicking to select multiple."
+                    "Click a time to select only it; hold Ctrl while clicking to add or remove times."
                 )
                 for switching_time in switching_times:
                     item = QtWidgets.QListWidgetItem(f"{switching_time:g} s")
-                    item.setData(USER_ROLE_RMS_SWITCHING_TIME, float(switching_time))
-                    switching_time_list.addItem(item)
-                    item.setSelected(
-                        any(
+                    item.setFlags(
+                        item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable
+                    )
+                    item.setCheckState(
+                        QtCore.Qt.CheckState.Checked
+                        if any(
                             abs(switching_time - selected) <= rms_analysis.RMS_TIME_EPSILON_S
                             for selected in selected_times
                         )
+                        else QtCore.Qt.CheckState.Unchecked
                     )
-                switching_time_list.itemSelectionChanged.connect(
-                    self._on_global_selection_changed
+                    item.setData(USER_ROLE_RMS_SWITCHING_TIME, float(switching_time))
+                    switching_time_list.addItem(item)
+                delegate = _RMSCheckListDelegate(switching_time_list)
+                delegate.selection_requested.connect(
+                    self._on_rms_switching_time_selection_requested
                 )
+                switching_time_list.setItemDelegate(delegate)
                 self.rms_switching_time_list = switching_time_list
+                switching_time_all_check = QtWidgets.QCheckBox("All switching times")
+                switching_time_all_check.setObjectName("rmsSwitchingTimeAll")
+                switching_time_all_check.setTristate(True)
+                switching_time_all_check.setToolTip(
+                    "Select or clear every available switching time."
+                )
+                self.rms_switching_time_all_check = switching_time_all_check
+                self._update_rms_switching_time_selector_state()
+                switching_time_all_check.stateChanged.connect(
+                    self._on_all_rms_switching_times_changed
+                )
         else:
             self.rms_switching_time_start_edit = QtWidgets.QLineEdit()
             self.rms_switching_time_start_edit.setObjectName("rmsSwitchingTimeStart")
@@ -1413,9 +1498,10 @@ class MainWindow(QtWidgets.QMainWindow):
             quantity_checks,
             self.rms_real_checkbox,
             self.rms_element_checks.values(),
-            switching_time_list,
-            self.rms_switching_time_start_edit,
-            self.rms_switching_time_end_edit,
+            switching_time_all_check=switching_time_all_check,
+            switching_time_list=switching_time_list,
+            switching_time_start_edit=self.rms_switching_time_start_edit,
+            switching_time_end_edit=self.rms_switching_time_end_edit,
         )
         self.rms_popup_scroll = QtWidgets.QScrollArea(self.rms_menu)
         self.rms_popup_scroll.setObjectName("rmsPopupScroll")
@@ -1439,7 +1525,12 @@ class MainWindow(QtWidgets.QMainWindow):
             catalog_context is None
             or not catalog_context.mm_results_are_current()
         ):
-            catalog_context = analysis_engine.load_plotter_catalog(Path(normalized))
+            catalog_context = analysis_engine.load_plotter_catalog(
+                Path(normalized),
+                pni_case_mode=self.session.pni_case_mode_enabled_by_project.get(
+                    normalized, False
+                ),
+            )
             self._mm_catalog_context_by_project[normalized] = catalog_context
         return catalog_context.catalog
 
@@ -1470,6 +1561,9 @@ class MainWindow(QtWidgets.QMainWindow):
             return analysis_engine.load_plotter_catalog(
                 Path(normalized),
                 check_cancel=cancel.throw_if_cancelled,
+                pni_case_mode=self.session.pni_case_mode_enabled_by_project.get(
+                    normalized, False
+                ),
             )
 
         worker = BackgroundTask(work, cancel_token, self)
@@ -1760,7 +1854,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.rms_switching_time_list is None:
             return []
         values: list[float] = []
-        for item in self.rms_switching_time_list.selectedItems():
+        for row in range(self.rms_switching_time_list.count()):
+            item = self.rms_switching_time_list.item(row)
+            if item.checkState() != QtCore.Qt.CheckState.Checked:
+                continue
             value = item.data(USER_ROLE_RMS_SWITCHING_TIME)
             try:
                 number = float(value)
@@ -1769,6 +1866,83 @@ class MainWindow(QtWidgets.QMainWindow):
             if math.isfinite(number):
                 values.append(number)
         return sorted(set(values))
+
+    def _update_rms_switching_time_selector_state(self) -> None:
+        time_list = self.rms_switching_time_list
+        all_check = self.rms_switching_time_all_check
+        if time_list is None or all_check is None:
+            return
+        total_count = time_list.count()
+        selected_count = sum(
+            time_list.item(row).checkState() == QtCore.Qt.CheckState.Checked
+            for row in range(total_count)
+        )
+        if total_count and selected_count == total_count:
+            state = QtCore.Qt.CheckState.Checked
+        elif selected_count:
+            state = QtCore.Qt.CheckState.PartiallyChecked
+        else:
+            state = QtCore.Qt.CheckState.Unchecked
+        blocker = QtCore.QSignalBlocker(all_check)
+        all_check.setCheckState(state)
+        all_check.setEnabled(bool(total_count))
+        del blocker
+
+    def _on_all_rms_switching_times_changed(self, state: int) -> None:
+        if self._loading or self.rms_switching_time_list is None:
+            return
+        select_all = QtCore.Qt.CheckState(state) in {
+            QtCore.Qt.CheckState.Checked,
+            QtCore.Qt.CheckState.PartiallyChecked,
+        }
+        was_loading = self._loading
+        self._loading = True
+        try:
+            item_state = (
+                QtCore.Qt.CheckState.Checked
+                if select_all
+                else QtCore.Qt.CheckState.Unchecked
+            )
+            for row in range(self.rms_switching_time_list.count()):
+                self.rms_switching_time_list.item(row).setCheckState(item_state)
+        finally:
+            self._loading = was_loading
+        self._update_rms_switching_time_selector_state()
+        self._on_global_selection_changed()
+
+    def _on_rms_switching_time_selection_requested(
+        self,
+        row: int,
+        additive: bool,
+    ) -> None:
+        time_list = self.rms_switching_time_list
+        if self._loading or time_list is None or not 0 <= row < time_list.count():
+            return
+        item = time_list.item(row)
+        was_selected = item.checkState() == QtCore.Qt.CheckState.Checked
+        selected_count = sum(
+            time_list.item(index).checkState() == QtCore.Qt.CheckState.Checked
+            for index in range(time_list.count())
+        )
+        was_loading = self._loading
+        self._loading = True
+        try:
+            if additive:
+                item.setCheckState(
+                    QtCore.Qt.CheckState.Unchecked
+                    if was_selected
+                    else QtCore.Qt.CheckState.Checked
+                )
+            else:
+                clear_only_selection = was_selected and selected_count == 1
+                for index in range(time_list.count()):
+                    time_list.item(index).setCheckState(QtCore.Qt.CheckState.Unchecked)
+                if not clear_only_selection:
+                    item.setCheckState(QtCore.Qt.CheckState.Checked)
+        finally:
+            self._loading = was_loading
+        self._update_rms_switching_time_selector_state()
+        self._on_global_selection_changed()
 
     def _update_voltage_selector_state(self) -> None:
         selected_count = sum(check.isChecked() for check in self.voltage_checks.values())
@@ -1811,6 +1985,31 @@ class MainWindow(QtWidgets.QMainWindow):
         self._sync_global_selections_from_ui()
         self.autosave()
         self.update_preview()
+
+    def _on_voltage_selection_requested(
+        self,
+        selected_check: _CtrlSelectableCheckBox,
+        additive: bool,
+    ) -> None:
+        if self._loading:
+            return
+        was_loading = self._loading
+        self._loading = True
+        try:
+            if additive:
+                selected_check.setChecked(not selected_check.isChecked())
+            else:
+                selected_count = sum(
+                    check.isChecked() for check in self.voltage_checks.values()
+                )
+                clear_only_selection = selected_check.isChecked() and selected_count == 1
+                for check in self.voltage_checks.values():
+                    check.setChecked(False)
+                if not clear_only_selection:
+                    selected_check.setChecked(True)
+        finally:
+            self._loading = was_loading
+        self._on_global_selection_changed()
 
     def _voltage_sort_key(self, value: str) -> tuple[int, float | str]:
         return (0, float(value)) if is_number(value) else (1, value)
@@ -1974,7 +2173,7 @@ class MainWindow(QtWidgets.QMainWindow):
             fault_types = self._fault_types_by_project.get(project_path)
             if fault_types is None:
                 scan = self.project_scans.get(project_path)
-                fault_types = _fault_types_by_case_run_for_scan(scan) if scan is not None else {}
+                fault_types = scan.fault_types_by_case_run if scan is not None else {}
                 self._fault_types_by_project[project_path] = fault_types
 
         prepared_rows = []
@@ -3008,11 +3207,27 @@ class MainWindow(QtWidgets.QMainWindow):
     def _ensure_voltage_um(self, projects: list[str], voltages: list[str]) -> bool:
         for project_path in projects:
             overrides = self.session.voltage_um_overrides_by_project.get(project_path, {})
-            scan = self.project_scans.get(project_path)
-            available = set(scan.voltage_configs) if scan is not None else set(
-                load_voltage_configs(project_path, um_overrides={})
-            )
-            available.update(overrides)
+
+            def available_voltage_keys() -> set[str]:
+                scan = self.project_scans.get(project_path)
+                configs = (
+                    scan.voltage_configs
+                    if scan is not None
+                    else load_voltage_configs(project_path, um_overrides={})
+                )
+                migrated_overrides = normalize_voltage_um_overrides(overrides, configs)
+                return set(configs) | set(migrated_overrides)
+
+            try:
+                available = available_voltage_keys()
+            except ValueError as exc:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Conflicting Um overrides",
+                    f"{Path(project_path).name}: {exc}\n\n"
+                    "Open Settings > Voltage Um and clear one of the conflicting values.",
+                )
+                return False
             missing = [voltage for voltage in voltages if voltage not in available]
             if not missing:
                 continue
@@ -3031,10 +3246,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 return False
             self.open_settings_dialog("Voltage Um")
             overrides = self.session.voltage_um_overrides_by_project.get(project_path, {})
-            available = set(scan.voltage_configs) if scan is not None else set(
-                load_voltage_configs(project_path, um_overrides={})
-            )
-            available.update(overrides)
+            try:
+                available = available_voltage_keys()
+            except ValueError as exc:
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Conflicting Um overrides",
+                    f"{Path(project_path).name}: {exc}\n\n"
+                    "Clear one of the conflicting values in Settings > Voltage Um.",
+                )
+                return False
             still_missing = [voltage for voltage in voltages if voltage not in available]
             if still_missing:
                 QtWidgets.QMessageBox.warning(
@@ -3102,16 +3323,23 @@ class MainWindow(QtWidgets.QMainWindow):
                 if scan is not None
                 else set()
             )
-            retained = [
-                key
-                for key in normalize_high_voltage_exclusions(
-                    self.session.high_voltage_include_overrides_by_project.get(
-                        normalized_path,
-                        [],
-                    )
+            overrides = normalize_high_voltage_exclusions(
+                self.session.high_voltage_include_overrides_by_project.get(
+                    normalized_path,
+                    [],
                 )
-                if key in current_keys
-            ]
+            )
+            if scan is not None:
+                overrides = [
+                    (
+                        canonical_voltage_key(voltage, scan.voltage_configs),
+                        case,
+                        run,
+                        bus,
+                    )
+                    for voltage, case, run, bus in overrides
+                ]
+            retained = list(dict.fromkeys(key for key in overrides if key in current_keys))
             if retained:
                 self.session.high_voltage_include_overrides_by_project[normalized_path] = retained
             else:
@@ -3157,6 +3385,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 iir_limit,
                 float(self.session.high_voltage_limit_factor),
                 dict(self.session.voltage_um_overrides_by_project),
+                pni_case_mode_by_project={
+                    path: self.session.pni_case_mode_enabled_by_project.get(
+                        path, False
+                    )
+                    for path in paths
+                },
                 force=force,
                 check_cancel=cancel.throw_if_cancelled,
                 log=log,
@@ -3181,11 +3415,10 @@ class MainWindow(QtWidgets.QMainWindow):
         for project_path, scan in scans.items():
             if project_path not in known_paths:
                 continue
-            self._fault_types_by_project[project_path] = _fault_types_by_case_run_for_scan(scan)
+            self._fault_types_by_project[project_path] = scan.fault_types_by_case_run
             metadata = sustained_sdpf_heatmap.metadata_from_cases(
                 [case.name for case in scan.case_infos],
                 self._fault_types_by_project[project_path],
-                scan.fault_types_by_run,
             )
             if project_path not in self.session.sustained_sdpf_heatmap_settings_by_project:
                 default_set = sustained_sdpf_heatmap.HeatmapSet(
@@ -3259,6 +3492,16 @@ class MainWindow(QtWidgets.QMainWindow):
 
         current_selected = set(self.session.voltages)
         selected = current_selected.intersection(discovered)
+        for voltage in current_selected - discovered:
+            mapped = {
+                canonical_voltage_key(voltage, scan.voltage_configs)
+                for project_path in selected_project_paths
+                if (scan := self.project_scans.get(project_path)) is not None
+            }
+            mapped.discard(voltage)
+            mapped.intersection_update(discovered)
+            if len(mapped) == 1:
+                selected.update(mapped)
         if not selected:
             selected = discovered
         options = self._sorted_voltages(discovered)
@@ -3534,7 +3777,10 @@ class MainWindow(QtWidgets.QMainWindow):
 
         def work(log, cancel, progress):
             log("Analysis started.")
-            log("Dashboard update will not run. Existing dashboard files are used for reports.")
+            log(
+                "Excel dashboard refresh is a separate action; existing dashboard files "
+                "are used for reports."
+            )
             prompt_log = self._frequency_prompting_log(log, cancel)
             written = actions.run_analysis_pipeline(
                 projects,
@@ -3685,6 +3931,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 self.session.voltages,
                 self.session.events,
                 dict(self.session.event_times),
+                pni_case_mode_enabled_by_project={
+                    path: self.session.pni_case_mode_enabled_by_project.get(
+                        path, False
+                    )
+                    for path in projects
+                },
                 excel_waveform_exports_enabled=self.session.excel_waveform_exports_enabled,
                 log=log,
                 check_cancel=cancel.throw_if_cancelled,
@@ -3702,6 +3954,12 @@ class MainWindow(QtWidgets.QMainWindow):
                 projects,
                 scopes,
                 self.session.events,
+                pni_case_mode_enabled_by_project={
+                    path: self.session.pni_case_mode_enabled_by_project.get(
+                        path, False
+                    )
+                    for path in projects
+                },
                 log=log,
                 check_cancel=cancel.throw_if_cancelled,
                 progress=progress,
@@ -3776,6 +4034,13 @@ class MainWindow(QtWidgets.QMainWindow):
                     for path in projects
                 },
                 rms_catalog_context_by_project=self._rms_catalog_contexts_for_projects(projects),
+                pni_case_mode_enabled_by_project={
+                    path: self.session.pni_case_mode_enabled_by_project.get(
+                        path, False
+                    )
+                    for path in projects
+                },
+                project_timing_by_project=self._project_timing_by_project(projects),
                 excel_waveform_exports_enabled=self.session.excel_waveform_exports_enabled,
                 log=log,
                 check_cancel=cancel.throw_if_cancelled,
@@ -3822,6 +4087,12 @@ class MainWindow(QtWidgets.QMainWindow):
                     for path in projects
                 },
                 rms_catalog_context_by_project=self._rms_catalog_contexts_for_projects(projects),
+                pni_case_mode_enabled_by_project={
+                    path: self.session.pni_case_mode_enabled_by_project.get(
+                        path, False
+                    )
+                    for path in projects
+                },
                 excel_waveform_exports_enabled=self.session.excel_waveform_exports_enabled,
                 log=log,
                 check_cancel=cancel.throw_if_cancelled,
@@ -3880,8 +4151,16 @@ class MainWindow(QtWidgets.QMainWindow):
                 sustained_sdpf_settings_by_project=sustained_settings_by_project,
                 sustained_sdpf_heatmap_settings_by_project=heatmap_settings,
                 sustained_sdpf_ranking_settings_by_project=ranking_settings,
+                render_heatmaps=False,
                 rms_settings_by_project=rms_settings,
                 rms_catalog_context_by_project=self._rms_catalog_contexts_for_projects(projects),
+                pni_case_mode_enabled_by_project={
+                    path: self.session.pni_case_mode_enabled_by_project.get(
+                        path, False
+                    )
+                    for path in projects
+                },
+                project_timing_by_project=self._project_timing_by_project(projects),
                 event_times=dict(self.session.event_times),
                 log=log,
                 check_cancel=cancel.throw_if_cancelled,
@@ -3989,12 +4268,11 @@ class MainWindow(QtWidgets.QMainWindow):
         case_names = [case.name for case in scan.case_infos] if scan is not None else []
         fault_types = self._fault_types_by_project.get(project_path)
         if fault_types is None:
-            fault_types = _fault_types_by_case_run_for_scan(scan) if scan is not None else {}
+            fault_types = scan.fault_types_by_case_run if scan is not None else {}
             self._fault_types_by_project[project_path] = fault_types
         return sustained_sdpf_heatmap.metadata_from_cases(
             case_names,
             fault_types,
-            scan.fault_types_by_run if scan is not None else None,
         )
 
     def _project_chart_axis_kwargs(self, project_paths: Iterable[str]) -> dict[str, object]:
@@ -4027,6 +4305,54 @@ class MainWindow(QtWidgets.QMainWindow):
             "envelope_chart_height": float(self.session.envelope_chart_height),
         }
 
+    def _project_timing_by_project(
+        self,
+        project_paths: Iterable[str],
+    ) -> dict[str, dict[str, object]]:
+        timings: dict[str, dict[str, object]] = {}
+        for raw_path in project_paths:
+            path = str(Path(raw_path).resolve())
+            scan = self.project_scans.get(path)
+            scanned_timing = (
+                load_project_timing(path)
+                if scan is None
+                else None
+            )
+            use_input_frequency = self.session.envelope_project_frequency_auto_by_project.get(
+                path, True
+            )
+            if use_input_frequency:
+                frequency = (
+                    scan.project_frequency
+                    if scan is not None
+                    else scanned_timing.frequency
+                )
+                if frequency is None:
+                    frequency = float(self.session.envelope_fallback_frequency)
+                    frequency_source = "shared Settings fallback"
+                else:
+                    frequency_source = "Input_Data!B16"
+            else:
+                frequency = self.session.envelope_project_frequency_overrides_by_project.get(
+                    path
+                )
+                if frequency is None:
+                    frequency = float(self.session.envelope_fallback_frequency)
+                    frequency_source = "shared Settings fallback"
+                else:
+                    frequency_source = "project Settings override"
+            timings[path] = {
+                "frequency": frequency,
+                "final_duration": (
+                    scan.final_duration if scan is not None else scanned_timing.final_duration
+                ),
+                "switch_type": (
+                    scan.switch_type if scan is not None else scanned_timing.switch_type
+                ),
+                "frequency_source": frequency_source,
+            }
+        return timings
+
     def _envelope_build_kwargs(self, project_paths: Iterable[str]) -> dict[str, object]:
         paths = [str(Path(path).resolve()) for path in project_paths]
         return {
@@ -4043,14 +4369,16 @@ class MainWindow(QtWidgets.QMainWindow):
             ),
             "envelope_fallback_frequency": float(self.session.envelope_fallback_frequency),
             **self._envelope_chart_kwargs(paths),
-            "project_timing_by_project": {
-                path: {
-                    "frequency": scan.project_frequency,
-                    "final_duration": scan.final_duration,
-                    "switch_type": scan.switch_type,
-                }
+            "project_timing_by_project": self._project_timing_by_project(paths),
+            "envelope_dashboard_csv_enabled_by_project": {
+                path: self.session.envelope_dashboard_csv_enabled_by_project.get(
+                    path, False
+                )
                 for path in paths
-                if (scan := self.project_scans.get(path)) is not None
+            },
+            "pni_case_mode_enabled_by_project": {
+                path: self.session.pni_case_mode_enabled_by_project.get(path, False)
+                for path in paths
             },
             "voltage_configs_by_project": {
                 path: scan.voltage_configs
@@ -4166,7 +4494,8 @@ class MainWindow(QtWidgets.QMainWindow):
         payload = message.removeprefix(FREQUENCY_FALLBACK_MESSAGE_PREFIX)
         project, frequency, context = (payload.split("|", 2) + ["", "", ""])[:3]
         warning = (
-            f"Frequency auto-detection failed; using fallback {frequency} Hz"
+            f"Waveform frequency auto-detection failed; using shared Settings fallback "
+            f"{frequency} Hz"
             f"{f' for {project}' if project else ''}"
             f"{f': {context}' if context else ''}"
         )
@@ -4179,10 +4508,14 @@ class MainWindow(QtWidgets.QMainWindow):
         message_box = QtWidgets.QMessageBox(self)
         message_box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
         message_box.setWindowTitle("Frequency Detection Failed")
-        message_box.setText(f"Automatic frequency detection failed. Fallback {frequency} Hz is being used.")
+        message_box.setText(
+            f"Waveform frequency auto-detection failed. The shared Settings fallback "
+            f"of {frequency} Hz will be used."
+        )
         message_box.setInformativeText(
-            "Continue only if this fallback is correct for the project. "
-            "To change it, stop this run and open Settings."
+            "This applies only when Input_Data!B16 has no valid project frequency. "
+            "Continue only if the shared fallback is correct for the project. To change it, "
+            "stop this run and open Settings."
         )
         continue_button = message_box.addButton(
             f"Continue with {frequency} Hz",
@@ -4280,7 +4613,6 @@ class MainWindow(QtWidgets.QMainWindow):
         for check in self.resonance_checkboxes.values():
             check.setEnabled(not busy)
         self.sustained_sdpf_checkbox.setEnabled(not busy)
-        self.reset_layout_button.setEnabled(not busy)
         rms_available = bool(self._current_project_path() and self.rms_element_checks)
         self.rms_checkbox.setEnabled(not busy and rms_available)
         self.rms_button.setEnabled(not busy and rms_available)
@@ -4292,6 +4624,8 @@ class MainWindow(QtWidgets.QMainWindow):
             check.setEnabled(not busy)
         if self.rms_switching_time_list is not None:
             self.rms_switching_time_list.setEnabled(not busy)
+        if self.rms_switching_time_all_check is not None:
+            self.rms_switching_time_all_check.setEnabled(not busy)
         for edit in (
             self.rms_switching_time_start_edit,
             self.rms_switching_time_end_edit,

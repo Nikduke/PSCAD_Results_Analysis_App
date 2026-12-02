@@ -219,6 +219,71 @@ class _ThemeProxyStyle(QtWidgets.QProxyStyle):
         painter.restore()
 
 
+def _draw_theme_spinbox_arrows(
+    spinbox: QtWidgets.QAbstractSpinBox,
+) -> None:
+    app = QtWidgets.QApplication.instance()
+    dark = bool(app and app.property("colorScheme") == "dark")
+    theme = DARK_THEME if dark else LIGHT_THEME
+    color = theme.text if spinbox.isEnabled() else theme.disabled_text
+    option = QtWidgets.QStyleOptionSpinBox()
+    spinbox.initStyleOption(option)
+    style = spinbox.style()
+    controls = (
+        (QtWidgets.QStyle.SubControl.SC_SpinBoxUp, True),
+        (QtWidgets.QStyle.SubControl.SC_SpinBoxDown, False),
+    )
+
+    painter = QtGui.QPainter(spinbox)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing, True)
+    painter.setPen(QtCore.Qt.PenStyle.NoPen)
+    painter.setBrush(_color(color))
+    for control, points_up in controls:
+        rect = style.subControlRect(
+            QtWidgets.QStyle.ComplexControl.CC_SpinBox,
+            option,
+            control,
+            spinbox,
+        )
+        width = min(7.0, rect.width() - 4.0)
+        height = min(5.0, rect.height() - 2.0)
+        if width < 3.0 or height < 3.0:
+            continue
+        center_x = rect.center().x()
+        center_y = rect.center().y()
+        half_width = width / 2.0
+        half_height = height / 2.0
+        points = (
+            (
+                QtCore.QPointF(center_x - half_width, center_y + half_height),
+                QtCore.QPointF(center_x + half_width, center_y + half_height),
+                QtCore.QPointF(center_x, center_y - half_height),
+            )
+            if points_up
+            else (
+                QtCore.QPointF(center_x - half_width, center_y - half_height),
+                QtCore.QPointF(center_x + half_width, center_y - half_height),
+                QtCore.QPointF(center_x, center_y + half_height),
+            )
+        )
+        painter.drawPolygon(QtGui.QPolygonF(points))
+    painter.end()
+
+
+class _ThemedSpinBoxMixin:
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt override
+        super().paintEvent(event)
+        _draw_theme_spinbox_arrows(self)
+
+
+class ThemedSpinBox(_ThemedSpinBoxMixin, QtWidgets.QSpinBox):
+    """Integer spin box whose arrows remain legible with the app stylesheet."""
+
+
+class ThemedDoubleSpinBox(_ThemedSpinBoxMixin, QtWidgets.QDoubleSpinBox):
+    """Floating-point spin box whose arrows remain legible with the app stylesheet."""
+
+
 def _install_theme_proxy_style(app: QtWidgets.QApplication) -> None:
     if getattr(app, "_results_analysis_theme_proxy", None) is not None:
         return

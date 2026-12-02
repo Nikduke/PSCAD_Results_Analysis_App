@@ -329,6 +329,7 @@ def test_settings_checkbox_persists_project_cache_choice(monkeypatch, tmp_path) 
     try:
         window._select_project_path(project)
         observed: list[tuple[bool, bool]] = []
+        dashboard_csv_observed: list[tuple[bool, bool]] = []
 
         def dialog_exec(dialog) -> int:
             check = next(
@@ -338,6 +339,14 @@ def test_settings_checkbox_persists_project_cache_choice(monkeypatch, tmp_path) 
             )
             observed.append((check.isEnabled(), check.isChecked()))
             check.setChecked(len(observed) != 1)
+            dashboard_csv_check = dialog.findChild(
+                QtWidgets.QCheckBox, "envelopeDashboardCsvCheck"
+            )
+            assert dashboard_csv_check is not None
+            dashboard_csv_observed.append(
+                (dashboard_csv_check.isEnabled(), dashboard_csv_check.isChecked())
+            )
+            dashboard_csv_check.setChecked(len(dashboard_csv_observed) == 1)
             return QtWidgets.QDialog.DialogCode.Accepted
 
         monkeypatch.setattr(QtWidgets.QDialog, "exec", dialog_exec)
@@ -345,7 +354,9 @@ def test_settings_checkbox_persists_project_cache_choice(monkeypatch, tmp_path) 
         settings_dialog.edit_settings(window)
 
         assert observed == [(True, True), (True, False)]
+        assert dashboard_csv_observed == [(True, False), (True, True)]
         assert storage.project_incremental_run_data_enabled(project)
+        assert session.envelope_dashboard_csv_enabled_by_project[project] is False
     finally:
         window.close()
         app.processEvents()
@@ -401,11 +412,23 @@ def test_envelope_build_uses_project_cache_and_can_bypass_it(tmp_path, monkeypat
             index=np.array([0.0]),
         )
         frame.index.name = "Time (s)"
+        dashboard_fragments = []
+        if kwargs["dashboard_csv_temp_dir"] is not None:
+            dashboard_fragments = voltage_envelope._write_dashboard_csv_fragments(
+                kwargs["dashboard_csv_temp_dir"],
+                _args[5],
+                scope.folder,
+                [("LGp", frame)],
+                _args[14],
+                _args[11],
+                _args[18],
+            )
         return voltage_envelope._VoltageBuildResult(
             [],
             [],
             [workbook],
             cache_updates={inf_path: ([("LGp", frame)], [])},
+            dashboard_csv_fragments=dashboard_fragments,
         )
 
     monkeypatch.setattr(voltage_envelope, "_build_voltage_workbooks", fake_build)
@@ -460,6 +483,17 @@ def test_envelope_build_uses_project_cache_and_can_bypass_it(tmp_path, monkeypat
     exclude_scope = ScopeEntry(name="No C2", mode="exclude", tokens=["C2"])
     voltage_envelope.build_voltage_envelopes(project, [exclude_scope], ["66"], **common)
     assert observed_cache_arguments[3] is None
+
+    voltage_envelope.build_voltage_envelopes(
+        project,
+        [ScopeEntry.full()],
+        ["66"],
+        create_dashboard_csvs=True,
+        **common,
+    )
+    dashboard_dir = project / "Dashboards" / "Envelope" / "Full"
+    assert pd.read_csv(dashboard_dir / "LGp.csv")["Case"].tolist() == ["C1"]
+    assert pd.read_csv(dashboard_dir / "LLp.csv").empty
 
 
 def test_warm_envelope_build_is_faster_and_keeps_outputs_equivalent(tmp_path, monkeypatch) -> None:

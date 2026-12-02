@@ -1,15 +1,20 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from results_analysis_app import scanner, storage, sustained_sdpf
 from results_analysis_app.common import as_float
-from results_analysis_app.project_config import VoltageConfig
+from results_analysis_app.project_config import (
+    VoltageConfig,
+    canonical_voltage_key,
+    normalize_available_voltages,
+)
 
 
-CACHE_VERSION = 8
+CACHE_VERSION = 9
 
 
 def _empty_cache() -> dict[str, Any]:
@@ -41,6 +46,9 @@ def _path_from_cache(value: Any, root: Path) -> Path:
 
 
 def _serialize_scan(scan: scanner.ProjectScan, root: Path) -> dict[str, Any]:
+    fault_types_by_case_run: dict[str, dict[str, str]] = {}
+    for (case, run), fault_type in sorted(scan.fault_types_by_case_run.items()):
+        fault_types_by_case_run.setdefault(case, {})[str(run)] = fault_type
     return {
         "exists": scan.exists,
         "chips": list(scan.chips),
@@ -93,10 +101,7 @@ def _serialize_scan(scan: scanner.ProjectScan, root: Path) -> dict[str, Any]:
             }
             for item in scan.high_voltage_log_measurements
         ],
-        "fault_types_by_run": {
-            str(run): fault_type
-            for run, fault_type in scan.fault_types_by_run.items()
-        },
+        "fault_types_by_case_run": fault_types_by_case_run,
         "available_voltages": list(scan.available_voltages),
         "voltage_configs": {
             voltage: {
@@ -234,15 +239,18 @@ def _deserialize_scan(project_path: str, payload: Any) -> scanner.ProjectScan | 
             )
         )
 
-    fault_types_by_run: dict[int, str] = {}
-    raw_fault_types = payload.get("fault_types_by_run")
+    fault_types_by_case_run: dict[tuple[str, int], str] = {}
+    raw_fault_types = payload.get("fault_types_by_case_run")
     if isinstance(raw_fault_types, dict):
-        for raw_run, raw_fault_type in raw_fault_types.items():
-            try:
-                run = int(raw_run)
-            except (TypeError, ValueError):
+        for raw_case, raw_runs in raw_fault_types.items():
+            case = str(raw_case).strip().casefold()
+            if not case or not isinstance(raw_runs, dict):
                 continue
-            fault_types_by_run[run] = str(raw_fault_type)
+            for raw_run, raw_fault_type in raw_runs.items():
+                run = _as_int(raw_run)
+                fault_type = str(raw_fault_type).strip()
+                if run is not None and fault_type:
+                    fault_types_by_case_run[(case, run)] = fault_type
 
     voltage_configs: dict[str, VoltageConfig] = {}
     raw_voltage_configs = payload.get("voltage_configs")
@@ -255,6 +263,15 @@ def _deserialize_scan(project_path: str, payload: Any) -> scanner.ProjectScan | 
             um = as_float(item.get("um"))
             if voltage and bus_prefix and um is not None and um > 0:
                 voltage_configs[str(raw_voltage)] = VoltageConfig(voltage, bus_prefix, um)
+
+    high_voltage_exclusions = [
+        replace(item, voltage=canonical_voltage_key(item.voltage, voltage_configs))
+        for item in high_voltage_exclusions
+    ]
+    high_voltage_log_measurements = [
+        replace(item, voltage=canonical_voltage_key(item.voltage, voltage_configs))
+        for item in high_voltage_log_measurements
+    ]
 
     sustained_sdpf_limits: dict[str, sustained_sdpf.SDPFVoltageLimits] = {}
     raw_sustained_limits = payload.get("sustained_sdpf_limits")
@@ -319,8 +336,11 @@ def _deserialize_scan(project_path: str, payload: Any) -> scanner.ProjectScan | 
         nonconv_cases=nonconv_cases,
         high_voltage_exclusions=high_voltage_exclusions,
         high_voltage_log_measurements=high_voltage_log_measurements,
-        fault_types_by_run=fault_types_by_run,
-        available_voltages=[str(value) for value in _payload_list(payload, "available_voltages")],
+        fault_types_by_case_run=fault_types_by_case_run,
+        available_voltages=normalize_available_voltages(
+            _payload_list(payload, "available_voltages"),
+            voltage_configs,
+        ),
         voltage_configs=voltage_configs,
         sustained_sdpf_limits=sustained_sdpf_limits,
         sustained_sdpf_limit_warnings=[
@@ -412,6 +432,8 @@ def cached_scan(
     if (
         not isinstance(stored_manifest, dict)
         or stored_manifest.get("exists") != current_manifest.get("exists")
+        or stored_manifest.get("pni_case_mode", False)
+        != current_manifest.get("pni_case_mode", False)
         or _manifest_section(stored_manifest, "files")
         != _manifest_section(current_manifest, "files")
     ):

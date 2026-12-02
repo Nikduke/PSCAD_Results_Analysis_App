@@ -12,6 +12,7 @@ from openpyxl import Workbook, load_workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 
+from results_analysis_app.project_config import DEFAULT_EVENT_TIMES
 from results_analysis_app.models import (
     DEFAULT_RESONANCE_AUTO_RELEASE,
     DEFAULT_RESONANCE_CHECKS,
@@ -770,7 +771,7 @@ def _float(value: Any, default: float) -> float:
 
 def analysis_guard_time(event_times: dict[str, float] | None) -> float:
     event_time = _float((event_times or {}).get("SFO"), 0.004)
-    tov_time = _float((event_times or {}).get("TOV"), 0.03)
+    tov_time = _float((event_times or {}).get("TOV"), DEFAULT_EVENT_TIMES["TOV"])
     return max(0.0, event_time + tov_time)
 
 

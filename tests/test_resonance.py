@@ -1,6 +1,13 @@
 from __future__ import annotations
 
 
+def test_analysis_guard_uses_20_ms_default_tov_time() -> None:
+    from results_analysis_app.resonance_checks import analysis_guard_time
+
+    assert analysis_guard_time(None) == 0.024
+    assert analysis_guard_time({"SFO": 0.004, "TOV": 0.03}) == 0.034
+
+
 def test_resonance_nominal_voltage_uses_voltage_key_not_um() -> None:
     from results_analysis_app.voltage_envelope import _nominal_voltage_from_key
 

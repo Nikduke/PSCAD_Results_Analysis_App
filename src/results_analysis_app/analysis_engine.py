@@ -59,7 +59,7 @@ class PlotterCatalogContext:
     """Reusable project catalog and run index for one connected workflow."""
 
     context: Any
-    run_index: dict[str, dict[int, Path]]
+    run_index: dict[str, dict[int, Path | tuple[Path, ...]]]
     catalog: Any
     mm_source_signature: tuple[int, int] | None = None
 
@@ -289,14 +289,13 @@ def _current_sustained_plot_results(
 
 
 def _clear_sustained_outputs(project_root: Path, scope_folder: str) -> None:
-    """Remove stale Sustained SDPF plot and heatmap outputs."""
+    """Remove stale Sustained SDPF plot outputs."""
     output_dir = _desired_output_dir(project_root, scope_folder, sustained_sdpf.SUSTAINED_SDPF)
     _clear_plot_cache_entry(project_root, output_dir)
     _remove_generated_directory(
         output_dir,
         project_root / "Plots" / "Generated" / scope_folder,
     )
-    sustained_sdpf_heatmap.clear_heatmaps(project_root, scope_folder)
 
 
 def _clear_rms_outputs(project_root: Path, scope_folder: str, quantity: str) -> None:
@@ -456,6 +455,8 @@ def create_plot_batches(
     rms_settings: Mapping[str, Any] | None = None,
     rms_catalog_context: PlotterCatalogContext | None = None,
     rms_selections: Iterable[rms_analysis.RMSSelection] | None = None,
+    rms_frequency_hz: float | None = None,
+    pni_case_mode: bool = False,
 ) -> list[Path]:
     outputs: list[Path] = []
     selected_events = [
@@ -477,13 +478,18 @@ def create_plot_batches(
                     project_root,
                     log,
                     check_cancel,
+                    pni_case_mode=pni_case_mode,
                 )
                 selections = rms_analysis.select_rms_rows_from_catalog(
                     catalog_context.catalog,
                     parsed_rms,
                     selected_voltages,
                     run_index=catalog_context.run_index,
-                    frequency_hz=load_project_frequency(project_root),
+                    frequency_hz=(
+                        rms_frequency_hz
+                        if rms_frequency_hz is not None
+                        else load_project_frequency(project_root)
+                    ),
                     check_cancel=check_cancel,
                     log=log,
                 )
@@ -602,6 +608,7 @@ def create_plot_batches(
                     if sustained_path.is_file():
                         sustained_path.unlink(missing_ok=True)
                     _clear_sustained_outputs(project_root, scope.folder)
+                    sustained_sdpf_heatmap.clear_heatmaps(project_root, scope.folder)
                 else:
                     current_results = _current_sustained_plot_results(
                         project_root,
@@ -674,6 +681,8 @@ def load_plotter_catalog(
     project_root: Path,
     log: LogFn | None = None,
     check_cancel: CancelFn | None = None,
+    *,
+    pni_case_mode: bool = False,
 ) -> PlotterCatalogContext:
     """Load one authoritative plotter catalog and its available run index."""
     from pscad_plotter_app_v3.services.project import (
@@ -684,7 +693,10 @@ def load_plotter_catalog(
     )
 
     discovery_service = ProjectDiscoveryService()
-    context = discovery_service.discover(project_root)
+    context = discovery_service.discover(
+        project_root,
+        pni_case_mode=pni_case_mode,
+    )
     context.state_dir.mkdir(parents=True, exist_ok=True)
     cache = CatalogCache(context.state_dir)
     try:
@@ -710,6 +722,7 @@ def _load_embedded_plotter_session(
     log: LogFn | None = None,
     check_cancel: CancelFn | None = None,
     catalog_context: PlotterCatalogContext | None = None,
+    pni_case_mode: bool = False,
 ):
     import pscad_plotter_app_v3
     from pscad_plotter_app_v3.services.exporter import ExcelExporter
@@ -720,9 +733,18 @@ def _load_embedded_plotter_session(
     _log(log, f"Using embedded plotter engine: pscad_plotter_app_v3 {version}")
 
     limit_service = LimitService()
-    context_data = catalog_context or load_plotter_catalog(project_root, log, check_cancel)
+    context_data = catalog_context or load_plotter_catalog(
+        project_root,
+        log,
+        check_cancel,
+        pni_case_mode=pni_case_mode,
+    )
     limits = limit_service.load_effective_limits(context_data.context)
-    renderer = MatplotlibRenderer(context_data.run_index, check_cancel)
+    renderer = MatplotlibRenderer(
+        context_data.run_index,
+        check_cancel,
+        pni_case_mode=bool(context_data.context.pni_case_mode),
+    )
     exporter = ExcelExporter(renderer)
     return context_data.catalog, limits, renderer, exporter
 
@@ -894,9 +916,15 @@ def _plot_source_manifest(
     for job in jobs:
         case_name = str(getattr(job, "case_name", ""))
         run_number = int(getattr(job, "run_number", 0))
+        group_label = str(getattr(job, "group_label", ""))
         try:
-            inf_path = run_index.get(case_name, {}).get(run_number)
-        except AttributeError:
+            resolver = getattr(renderer, "resolve_inf_path", None)
+            inf_path = (
+                resolver(case_name, run_number, group_label)
+                if callable(resolver)
+                else run_index.get(case_name, {}).get(run_number)
+            )
+        except (AttributeError, FileNotFoundError, ValueError):
             inf_path = None
         if inf_path is None:
             marker = f"missing:{case_name}:{run_number}"
@@ -1232,7 +1260,7 @@ def _render_plot_plans_parallel(
                 max_workers=worker_count,
                 mp_context=multiprocessing.get_context("spawn"),
                 initializer=initialize_plot_process,
-                initargs=(run_index,),
+                initargs=(run_index, bool(getattr(renderer, "pni_case_mode", False))),
             )
         except Exception as exc:
             _log(log, f"Parallel plotting unavailable; continuing sequentially: {exc}")
@@ -1356,6 +1384,7 @@ def _render_plot_batches_direct(
     ] | None = None,
     rms_settings: Mapping[str, Any] | None = None,
     rms_catalog_context: PlotterCatalogContext | None = None,
+    pni_case_mode: bool = False,
 ) -> None:
     _cancel(check_cancel)
     selected_scopes = list(scopes)
@@ -1374,6 +1403,7 @@ def _render_plot_batches_direct(
         log,
         check_cancel,
         catalog_context=rms_catalog_context,
+        pni_case_mode=pni_case_mode,
     )
 
     from pscad_plotter_app_v3.services.batch_excel import BatchExcelService
@@ -1610,6 +1640,7 @@ def render_plot_batches(
     ] | None = None,
     rms_settings: Mapping[str, Any] | None = None,
     rms_catalog_context: PlotterCatalogContext | None = None,
+    pni_case_mode: bool = False,
 ) -> None:
     selected_scopes = list(scopes)
     selected_events = list(events)
@@ -1634,6 +1665,7 @@ def render_plot_batches(
         sustained_cache_validations_by_scope=sustained_cache_validations_by_scope,
         rms_settings=rms_settings,
         rms_catalog_context=rms_catalog_context,
+        pni_case_mode=pni_case_mode,
     )
     if sustained_sdpf_settings is not None or sustained_sdpf.SUSTAINED_SDPF in selected_events:
         render_sustained_heatmaps(
@@ -1661,6 +1693,7 @@ def render_sustained_heatmaps(
     sustained_cache_validations_by_scope: Mapping[
         str, sustained_sdpf.SustainedSDPFCacheValidation
     ] | None = None,
+    force: bool = False,
 ) -> None:
     """Regenerate Sustained SDPF heatmaps from saved analysis results."""
     selected_scopes = list(scopes)
@@ -1694,6 +1727,11 @@ def render_sustained_heatmaps(
             result_mapping = payload.get("results", {})
             voltages = [str(key) for key in result_mapping] if isinstance(result_mapping, dict) else []
         if not voltages:
+            _log(
+                log,
+                f"Sustained heatmaps unavailable for {scope.folder}: "
+                "the saved result cache has no per-voltage Run × MM observations.",
+            )
             sustained_sdpf_heatmap.clear_heatmaps(project_root, scope.folder)
             continue
         sustained_sdpf_heatmap.clear_obsolete_heatmap_voltages(
@@ -1719,7 +1757,7 @@ def render_sustained_heatmaps(
         shared_manifest_current = validation.shared_manifest_current
         for voltage in voltages:
             _cancel(check_cancel)
-            sustained_sdpf_heatmap.generate_heatmap_sets(
+            groups = sustained_sdpf_heatmap.generate_heatmap_sets(
                 project_root,
                 scope.folder,
                 voltage,
@@ -1729,4 +1767,7 @@ def render_sustained_heatmaps(
                 check_cancel=check_cancel,
                 payload=payload,
                 shared_manifest_current=shared_manifest_current,
+                force=force,
             )
+            count = sum(len(paths) for _name, paths in groups)
+            _log(log, f"Sustained heatmaps ready: {scope.folder} | {voltage} kV | files={count}")

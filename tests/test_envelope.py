@@ -92,6 +92,207 @@ def test_output_tree_does_not_precreate_generated_plot_folders(tmp_path) -> None
     assert not (project / "Plots" / "Generated").exists()
 
 
+def test_envelope_dashboard_csvs_group_by_case_and_bus_and_combine_voltages(
+    tmp_path,
+) -> None:
+    import pandas as pd
+
+    from results_analysis_app import voltage_envelope
+    from results_analysis_app.models import ScopeEntry
+
+    def run_frame(case, run, bus, phase_a, phase_b):
+        return pd.DataFrame(
+            {
+                "Max_A": phase_a,
+                "Max_B": phase_b,
+                "MM_name": [bus, bus],
+                "Case": [f"{case}-{run}", f"{case}-{run}"],
+            }
+        )
+
+    statistics = pd.DataFrame(
+        [
+            {"Case": "C1", "Run#": 1, "Fault_type": "BG"},
+            {"Case": "C1", "Run#": 2, "Fault_type": "AG"},
+            {"Case": "C2", "Run#": 1, "Fault_type": "AB"},
+        ]
+    )
+    fragments_dir = tmp_path / "fragments"
+    fragments_dir.mkdir()
+    voltage_66 = voltage_envelope._write_dashboard_csv_fragments(
+        fragments_dir,
+        "66",
+        "Full",
+        [
+            ("LGp", run_frame("C1", 1, "MM_66_A", [1.0, 8.0], [5.0, 2.0])),
+            ("LGp", run_frame("C1", 2, "MM_66_A", [7.0, 2.0], [3.0, 9.0])),
+            ("LLp", run_frame("C1", 1, "MM_66_A", [11.0, 18.0], [15.0, 12.0])),
+            ("LLp", run_frame("C1", 2, "MM_66_A", [17.0, 12.0], [13.0, 19.0])),
+        ],
+        statistics,
+        0.1,
+        None,
+    )
+    voltage_161 = voltage_envelope._write_dashboard_csv_fragments(
+        fragments_dir,
+        "161",
+        "Full",
+        [
+            ("LGp", run_frame("C2", 1, "MM_161_B", [4.0, 6.0], [3.0, 2.0])),
+            ("LLp", run_frame("C2", 1, "MM_161_B", [14.0, 16.0], [13.0, 12.0])),
+        ],
+        statistics,
+        0.1,
+        None,
+    )
+
+    project = tmp_path / "Project"
+    outputs = voltage_envelope._write_dashboard_csv_outputs(
+        project,
+        [ScopeEntry.full()],
+        [*voltage_66, *voltage_161],
+        None,
+        None,
+    )
+
+    dashboard_folder = project / "Dashboards" / "Envelope" / "Full"
+    assert set(outputs) == {dashboard_folder / "LGp.csv", dashboard_folder / "LLp.csv"}
+    lg = pd.read_csv(dashboard_folder / "LGp.csv")
+    assert list(lg.columns) == voltage_envelope.DASHBOARD_ENVELOPE_HEADERS
+    assert len(lg) == 4
+    c1 = lg[lg["Case"] == "C1"].reset_index(drop=True)
+    assert c1["Max_all"].tolist() == [9.0, 3.0]
+    assert c1["Run"].tolist() == [2, 2]
+    assert c1["Fault_type"].tolist() == ["AG", "AG"]
+    assert c1["MM_name_all"].tolist() == ["MM_66_A", "MM_66_A"]
+    assert set(lg["Case"]) == {"C1", "C2"}
+    assert set(lg.loc[lg["Case"] == "C2", "MM_name_all"]) == {"MM_161_B"}
+    assert len(pd.read_csv(dashboard_folder / "LLp.csv")) == 4
+
+    def cancel_write():
+        raise RuntimeError("cancelled")
+
+    try:
+        voltage_envelope._write_dashboard_csv_outputs(
+            project,
+            [ScopeEntry.full()],
+            [*voltage_66, *voltage_161],
+            None,
+            cancel_write,
+        )
+    except RuntimeError as exc:
+        assert str(exc) == "cancelled"
+    else:
+        raise AssertionError("dashboard CSV writing should honor cancellation")
+    assert not list(dashboard_folder.glob(".*.tmp"))
+
+
+def test_refresh_dashboards_finds_nested_workbooks(tmp_path, monkeypatch) -> None:
+    from contextlib import nullcontext
+
+    from results_analysis_app import actions
+
+    dashboard_root = tmp_path / "Dashboards"
+    top_level = dashboard_root / "Existing.xlsx"
+    nested = dashboard_root / "Envelope" / "Full" / "Voltage_envelope_dashboard.xlsm"
+    locked = dashboard_root / "Envelope" / "Full" / "~$temporary.xlsx"
+    outside = tmp_path / "Not_a_dashboard.xlsx"
+    for path in (top_level, nested, locked, outside):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"test")
+
+    opened: list[str] = []
+    class Workbook:
+        def RefreshAll(self):
+            pass
+
+        def Save(self):
+            pass
+
+        def Close(self, **_kwargs):
+            pass
+
+    class Workbooks:
+        def Open(self, path, **_kwargs):
+            opened.append(path)
+            return Workbook()
+
+    class Excel:
+        def __init__(self):
+            self.Workbooks = Workbooks()
+
+        def CalculateUntilAsyncQueriesDone(self):
+            pass
+
+    monkeypatch.setattr(actions, "excel_app", lambda: nullcontext(Excel()))
+    monkeypatch.setattr(actions.time, "sleep", lambda _seconds: None)
+
+    actions.refresh_dashboards(tmp_path)
+
+    assert opened == [str(nested), str(top_level)]
+
+
+def test_run_analysis_pipeline_passes_project_dashboard_csv_setting(
+    tmp_path, monkeypatch
+) -> None:
+    from results_analysis_app import actions
+    from results_analysis_app.models import ScopeEntry
+
+    project = tmp_path / "Project"
+    project.mkdir()
+    project_key = str(project.resolve())
+    captured: dict[str, object] = {}
+
+    def capture_envelope_build(*_args, **kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(actions, "build_voltage_envelopes", capture_envelope_build)
+    monkeypatch.setattr(actions, "create_plot_batches", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr(actions, "render_plot_batches", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(actions, "build_reports_from_existing_plots", lambda *_args, **_kwargs: [])
+
+    actions.run_analysis_pipeline(
+        [project],
+        [ScopeEntry.full()],
+        ["66"],
+        [],
+        envelope_dashboard_csv_enabled_by_project={project_key: True},
+    )
+
+    assert captured["envelope_dashboard_csv_enabled_by_project"] == {
+        project_key: True
+    }
+
+
+def test_build_envelopes_applies_project_dashboard_csv_setting(
+    tmp_path, monkeypatch
+) -> None:
+    from results_analysis_app import actions
+    from results_analysis_app.models import ScopeEntry
+
+    project = tmp_path / "Project"
+    project.mkdir()
+    project_key = str(project.resolve())
+    captured: dict[str, object] = {}
+
+    def capture_build(*_args, **kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(
+        actions.voltage_envelope, "build_voltage_envelopes", capture_build
+    )
+    actions.build_voltage_envelopes(
+        [project],
+        [ScopeEntry.full()],
+        ["66"],
+        envelope_dashboard_csv_enabled_by_project={project_key: True},
+    )
+
+    assert captured["create_dashboard_csvs"] is True
+
+
 def test_run_analysis_pipeline_passes_project_dashboard_mapping_to_reports(
     tmp_path, monkeypatch
 ) -> None:
@@ -208,6 +409,7 @@ def test_run_analysis_pipeline_reuses_one_rms_catalog_and_selection_set(
     ]
     loader_calls = 0
     captured: dict[str, dict[str, object]] = {}
+    selected_frequencies: list[float | None] = []
 
     monkeypatch.setattr(actions, "build_voltage_envelopes", lambda *_args, **_kwargs: [])
 
@@ -217,11 +419,11 @@ def test_run_analysis_pipeline_reuses_one_rms_catalog_and_selection_set(
         return catalog_context
 
     monkeypatch.setattr(actions.analysis_engine, "load_plotter_catalog", load_catalog)
-    monkeypatch.setattr(
-        actions.rms_analysis,
-        "select_rms_rows_from_catalog",
-        lambda *_args, **_kwargs: selections,
-    )
+    def select_rms_rows(*_args, **kwargs):
+        selected_frequencies.append(kwargs.get("frequency_hz"))
+        return selections
+
+    monkeypatch.setattr(actions.rms_analysis, "select_rms_rows_from_catalog", select_rms_rows)
 
     def capture_create(*_args, **kwargs):
         captured["create"] = kwargs
@@ -250,9 +452,11 @@ def test_run_analysis_pipeline_reuses_one_rms_catalog_and_selection_set(
                 "elements": ["MM_161_A"],
             }
         },
+        project_timing_by_project={project_key: {"frequency": 55.0}},
     )
 
     assert loader_calls == 1
+    assert selected_frequencies == [55.0]
     assert captured["create"]["rms_catalog_context_by_project"][project_key] is catalog_context
     assert captured["render"]["rms_catalog_context_by_project"][project_key] is catalog_context
     assert captured["create"]["rms_selections_by_project"][project_key] == selections
@@ -734,6 +938,87 @@ def test_high_voltage_sheet_preserves_per_signal_analysis_rows() -> None:
     assert result["Max_abs"].tolist() == [600.0, 650.0]
 
 
+def test_fault_mapping_is_case_insensitive_and_keeps_reused_runs_separate() -> None:
+    import pandas as pd
+
+    from results_analysis_app import voltage_envelope
+
+    statistics = pd.DataFrame(
+        [
+            {"Case": "Case-A", "Run#": 1, "Fault_type": "AG"},
+            {"Case": "Case-B", "Run#": 1, "Fault_type": "ABG"},
+        ]
+    )
+    phase_rows = pd.DataFrame(
+        {
+            "Case_A": ["case-a", "CASE-B", "Case-A"],
+            "Run_A": [1, 1, 1],
+            "Max_A": [10.0, 20.0, 30.0],
+        }
+    )
+
+    mapped = voltage_envelope._map_fault_types_phase(phase_rows, statistics)
+    exclusions = voltage_envelope._map_exclusion_fault_types(
+        pd.DataFrame({"Case": ["case-a", "CASE-B"], "Run": [1, 1]}),
+        statistics,
+        ["Case", "Run", "Fault_type"],
+    )
+
+    assert mapped["Fault_type_A"].tolist() == ["AG", "ABG", "AG"]
+    assert mapped["Max_A"].tolist() == [10.0, 20.0, 30.0]
+    assert exclusions["Fault_type"].tolist() == ["AG", "ABG"]
+    assert len(exclusions) == 2
+
+
+def test_sustained_fault_mapping_uses_case_insensitive_case_run_key() -> None:
+    import pandas as pd
+
+    from results_analysis_app import sustained_sdpf, voltage_envelope
+
+    phase = sustained_sdpf.PhaseStressResult(
+        measurement="LGp",
+        phase="A-G",
+        sdpf_rms_kv=0.0,
+        sdpf_peak_kv=0.0,
+        margin_rms_kv=0.0,
+        margin_peak_kv=0.0,
+        longest_margin_s=0.0,
+        longest_sdpf_s=0.0,
+        sustained_peak_kv=0.0,
+        sustained_rms_kv=0.0,
+        sustained_ratio=0.0,
+        classification="",
+    )
+    cached_result = sustained_sdpf.SustainedSDPFResult(
+        scope_folder="Full",
+        voltage="66",
+        case="case-a",
+        run=1,
+        mm_name="MM_66_A",
+        fault_type="",
+        duration_s=0.1,
+        governing=phase,
+        phases=(phase,),
+    )
+    statistics = pd.DataFrame(
+        [{"Case": "Case-A", "Run#": 1, "Fault_type": "AG"}]
+    )
+
+    results = voltage_envelope._sustained_results_for_scope(
+        [{"result": cached_result.to_dict()}],
+        "Full",
+        "66",
+        0.1,
+        statistics,
+        None,
+        "signature",
+        1,
+    )
+
+    assert len(results) == 1
+    assert results[0].fault_type == "AG"
+
+
 def test_frequency_detection_tries_later_phases_before_fallback() -> None:
     import numpy as np
 
@@ -1107,3 +1392,49 @@ def test_envelope_reduction_preserves_ranked_source_provenance() -> None:
     assert result.loc[0, "Case_B"] == "C1"
     assert result.loc[1, "Case_B"] == "C2"
     assert np.isnan(result.loc[2, "Max_B"])
+
+
+def test_envelope_dashboard_export_preserves_hyphens_in_case_names(tmp_path) -> None:
+    import pandas as pd
+
+    from results_analysis_app import voltage_envelope
+    from results_analysis_app.models import ScopeEntry
+
+    source = pd.DataFrame(
+        {
+            "Max_A": [12.3],
+            "MM_name": ["MM_66_A"],
+            "Case": ["Grid-Case-7"],
+        }
+    )
+    statistics = pd.DataFrame(
+        [{"Case": "Grid-Case", "Run#": 7, "Fault_type": "AG"}]
+    )
+    fragments_dir = tmp_path / "fragments"
+    fragments_dir.mkdir()
+    fragments = voltage_envelope._write_dashboard_csv_fragments(
+        fragments_dir,
+        "66",
+        "Full",
+        [("LGp", source)],
+        statistics,
+        0.1,
+        None,
+    )
+    project = tmp_path / "project"
+    outputs = voltage_envelope._write_dashboard_csv_outputs(
+        project,
+        [ScopeEntry.full()],
+        fragments,
+        None,
+        None,
+    )
+
+    dashboard_csv = project / "Dashboards" / "Envelope" / "Full" / "LGp.csv"
+    assert dashboard_csv in outputs
+    result = pd.read_csv(dashboard_csv)
+
+    assert result.loc[0, "Case"] == "Grid-Case"
+    assert result.loc[0, "Run"] == 7
+    assert result.loc[0, "Fault_type"] == "AG"
+    assert result.loc[0, "Max_all"] == 12.3

@@ -1,6 +1,6 @@
 # Codex handoff: PSCAD Results Analysis
 
-Last reviewed: 2026-09-25
+Last reviewed: 2026-11-07
 
 This is the short, current handoff for starting a new Codex chat in this
 project. It describes the implemented app and its contracts; the source code
@@ -27,20 +27,25 @@ not use destructive reset/checkout commands.
 
 `graphify-out/` is a generated, ignored local graph for repository navigation.
 When it exists, use Graphify's `query`, `path`, and `explain` commands to locate
-the relevant modules and relationships before opening source files. Rebuild the
-code graph after source changes with:
+the relevant modules and relationships before opening source files. For
+code-only changes, refresh the graph with:
 
 ```bat
-..\.conda\pscad-results-analysis\Scripts\graphify.exe . --update --code-only
+..\.conda\pscad-results-analysis\Scripts\graphify.exe update .
 ..\.conda\pscad-results-analysis\Scripts\graphify.exe cluster-only .
 ```
 
-The current graph is a code-navigation layer (1,778 nodes, 5,120 edges, 80
-communities, refreshed from the working tree after commit `690a3dbc`). It does
-not override source or
-tests, and its inferred relationships should be verified before changing
-behavior. The project documentation listed above remains the semantic handoff
-for engineering methods and operating rules.
+The CLI `update` command refreshes code files. When documentation changes, use
+the Graphify skill's incremental `--update` procedure so semantic document
+nodes are refreshed too.
+
+The structural code graph was refreshed on 2026-11-07. Semantic document nodes
+remain from 2026-10-28 because the installed Graphify CLI only supports code
+extraction; use the current documentation as authoritative until its semantic
+refresh completes. Consult `graphify-out/GRAPH_REPORT.md` for graph counts. The
+graph does not override source or tests; verify inferred relationships before
+changing behavior. The project documentation listed above remains the semantic
+handoff for engineering methods and operating rules.
 
 ## What the app is
 
@@ -49,6 +54,7 @@ results. It can:
 
 - add and cache one or more PSCAD result projects;
 - discover cases, runs, fault types, voltages, MM buses/elements, scopes, dashboards, and exclusions;
+- optionally combine nested PNI subsystem run files into logical case/run identities (project-specific, default off);
 - build LGp and LLp voltage-envelope workbooks and Excel charts;
 - run Stress, Late Growth, No-settle Growth, peak-envelope Sustained SDPF, and project-specific RMS checks;
 - select RMS LG/LL quantities and alphabetized MM elements from the first analysis control;
@@ -86,7 +92,8 @@ one cache-validation result per scope through batch creation, plotting,
 heatmaps, and report assembly. The step buttons are narrower and should not
 silently redo unrelated stages. It does not refresh Excel dashboards. Use
 `Dashboards update` for Excel `RefreshAll`; use `Scan figures` only to discover
-or recatalog saved dashboard figures.
+or recatalog saved dashboard figures. Dashboard refresh scans workbooks
+recursively under `Dashboards`, including scope-specific envelope folders.
 
 ## Main source map
 
@@ -102,7 +109,7 @@ or recatalog saved dashboard figures.
 | Checks | `resonance_checks.py`, `sustained_sdpf.py`, `rms_analysis.py`, `real_rms.py` | Existing envelope checks, project-defined Sustained SDPF persistence, and project-specific legacy/creator-style RMS selection |
 | Heatmaps | `sustained_sdpf_heatmap.py` | Persisted Run x MM aggregation and heatmap rendering |
 | Plot bridge | `analysis_engine.py`, `src/pscad_plotter_app_v3/` | Batch creation, MM plotting, process execution, and waveform Excel export |
-| Plotter conventions | `pscad_plotter_app_v3/services/project_conventions.py` | Case/run filename parsing, statistic-file selection, fault-label normalization, and statistic-row parsing |
+| Plotter conventions | `pscad_plotter_app_v3/services/project_conventions.py` | Standard/PNI case-run identity, MM-group member selection, statistic-file selection, fault-label normalization, and statistic-row parsing |
 | Plotter waveform I/O | `pscad_plotter_app_v3/services/waveform_io.py` | `.inf` descriptor parsing, PGB-to-`.out` mapping, raw waveform reads, and waveform-frame operations; it does not own case/run parsing |
 | Shared workflow helpers | `common.py`, `plot_naming.py`, `plot_execution.py` | Shared cancellation/logging, atomic workbook writes, filename tokens, and bounded plot-worker policy |
 | Reports | `reporting.py` | DOCX report assembly and figure insertion |
@@ -123,17 +130,21 @@ every selected project.
 | --- | --- | --- |
 | Session/autosave | app-level UI selections plus project-keyed settings and overrides | raw waveform arrays |
 | `.state/project_scan_cache.json` | compact discovery metadata, input timing/voltage/MM data, proposals, and dashboard catalogs | full `.out` inventory and waveform data |
-| project `.state/analysis_cache.json` | one compact stage-signature/output-metadata cache plus the project cache setting | engineering result payloads and waveform arrays |
+| project `.state/analysis_cache.json` | one compact stage-signature/output-metadata cache, per-voltage heatmap render records, and the project cache setting | engineering result payloads, heatmap image bytes, and waveform arrays |
 | project `.state/envelope_data.sqlite3` | optional compact derived per-run envelope arrays keyed by source and calculation settings | raw PSCAD waveform samples and stale source runs |
 | `Sustained_SDpf.json` | compact Sustained observations, selection references, heatmap flags, and source fingerprint | raw cycle samples, plot settings, RMS diagnostics |
 | generated folders | authoritative current workbooks, PNG/Excel outputs, and DOCX reports | duplicate cache manifests in every output folder |
 
-Current source versions are: project scan cache **8**, project analysis cache
+Current source versions are: project scan cache **9**, project analysis cache
 **1**, voltage-envelope manifest **3**, RMS result selection **5**, Sustained
 result JSON **19**, Sustained summary workbook **4**, plot-batch manifest **4**,
-report manifest **2**, RMS report layout **3**, and Sustained report layout **3**.
+report manifest **2**, RMS report layout **3**, and Sustained report layout **4**.
+Sustained SDPF heatmap render records are version **1** within the existing
+project analysis cache. Normal analysis reuses matching heatmap images; the
+explicit `Rebuild heatmaps` action forces a fresh render.
+
 The embedded plotter's SQLite/MM caches are **3/3**. The envelope run-data
-cache is version **1**. Obsolete or incomplete artifacts are rebuilt; they are
+cache is version **2**. Obsolete or incomplete artifacts are rebuilt; they are
 not treated as valid empty results. The envelope cache stores derived
 per-run arrays only; raw PSCAD waveform samples are never persisted.
 
@@ -181,9 +192,24 @@ covered by plotting tests.
    valid entry from `.state/project_scan_cache.json` or calls
    `scanner.scan_project` for a missing/changed project. A cold scan inventories
    `.inf` descriptors, project timing/frequency, voltage/MM configuration,
-   NonConv information, outputs, and PSCAD-log candidates. The first valid
-   `Statistic*.out` supplies the project-wide `Run# -> Fault_type` map. The
-   scan keeps compact UI metadata, not full output-file lists.
+   NonConv information, outputs, and PSCAD-log candidates. All valid
+   `Statistic*.out` files contribute to a case-insensitive
+   `(Case, Run#) -> Fault_type` map; in PNI mode, `Case` is the enclosing
+   logical case. The scan keeps compact UI metadata, not full output-file lists.
+   With the project-specific PNI case-layout option enabled, nested
+   `Case_folder/<case>/<subproject-output-dir>/<subproject>_rNNNNN.inf` files
+   are grouped by enclosing case folder and run suffix. Each logical run keeps
+   its member `.inf` paths; a requested MM `Group` routes to its unique
+   subsystem before associated `.out` channels are read. No Multi-run
+   component or cross-subsystem waveform concatenation is assumed. See
+   `ANALYSIS_METHODS.md` section 2.1 for sample counts, dashboard CSV sources,
+   and the remaining PNI raw-output validation limitation.
+   For PNI plot metadata, the renderer reads all `Statistic*.out` files in the
+   same logical case's member output directories, sorted by path. The first
+   row supplies event/other fields; a missing fault label can be filled from
+   the first nonmissing label, and the first nonmissing label wins conflicts.
+   Missing run/fault metadata adds no fault label to the plot title or
+   filename. With PNI mode off, statistic lookup remains owner-local.
    In the project tree, double-click the project-name cell to open project-
    specific Settings, or double-click the status cell to open the project
    folder through the operating system. Project-specific scan data and UI state
@@ -203,9 +229,27 @@ covered by plotting tests.
    not trigger a full raw-results scan.
 3. **Select work.** The UI passes selected projects, scopes, voltages, envelopes,
    settings, exclusions, and include overrides to the functions in `actions.py`.
+   The project-specific PNI setting is persisted in `AppSession`; `main_window`
+   passes it through `actions.py` to project scanning, plot-batch creation, and
+   rendering. `analysis_engine.load_plotter_catalog` applies it to discovery,
+   and the embedded renderer receives the same mode.
    Voltage levels are selected through the `Voltages` popup: `All voltages`
    is the tri-state master checkbox and the entries below it are the individual
-   levels. RMS is the first Analysis control; its popup is project-specific and
+   nominal levels. When `MM_blocks.Un` is present, it is the displayed and
+   output voltage key; `MM_blocks.Group` remains the prefix used to route
+   waveform reads. Report image discovery uses that mapped group prefix for
+   event and Sustained SDPF, RMS, and resonance plots; report titles and
+   captions use `Un`. A
+   prefix key such as `MM_23` is not shown as a second voltage when its
+   workbook row maps it to `Un=230`. Unmatched `.inf` prefixes
+   remain selectable so a manual `Um` can be entered. Plain click selects only
+   one level; Ctrl+click toggles it with the existing selection, and clicking
+   the sole selected level again clears it. Old saved prefix selections,
+   manual `Um` values, and High Voltage include overrides migrate to the unique
+   workbook `Un` key. Existing High Voltage rows are normalized too. Conflicting
+   prefix and nominal `Um` overrides stop the build with a clear Settings
+   warning.
+   RMS is the first Analysis control; its popup is project-specific and
    lists LG/LL quantities, the default-on Real RMS toggle, and alphabetized MM
    elements. It is enabled only
    when the highlighted project is checked and its project MM-results catalog
@@ -333,9 +377,11 @@ covered by plotting tests.
   subset of the available MM elements. Analysis and RMS selections are restored
   independently when the active project changes.
 - The switching-time selector follows `Input_Data!B5`: `Sequential` and
-  `None` show a sorted discrete switching-time list with normal click and
-  Ctrl+click extended selection, all selected by default; other switch types
-  show inclusive `Start time [s]` and `End time [s]` fields, defaulted to the
+  `None` show sorted checkbox-style switching times plus an `All switching
+  times` master checkbox. Plain click selects only one time; Ctrl+click toggles
+  it with the existing selection, and clicking the sole selected time again
+  clears it. All times are selected by default. Other switch types show
+  inclusive `Start time [s]` and `End time [s]` fields, defaulted to the
   available range. A row is included when any
   available `Tswitch_a/b/c` value is inside the active selection. The switch
   type is read during the project scan and the time values come from the
@@ -376,7 +422,7 @@ The implementation uses the project-defined peak-envelope persistence method:
 
 - fixed LG paths: `A-G`, `B-G`, `C-G`;
 - fixed LL paths: `A-B`, `B-C`, `C-A`;
-- the default minimum persistence is 30 ms of physical peak-envelope duration;
+- the default minimum persistence is 20 ms of physical peak-envelope duration;
   the app derives `ceil(duration × frequency)` consecutive complete cycles and
   uses that as a minimum qualification condition as well as a reported coverage
   value;
@@ -501,9 +547,11 @@ Heatmap rules:
 Reports use the configured heatmap-set name as the concise subsection label,
 followed by semantic headings such as `Split S: S1` or `Combined panels`.
 Raw PNG filenames and technical Y/X configuration strings are not used as
-report headings. A valid no-candidate cache may still render heatmaps through
-`Rebuild heatmaps`, but reports attach them only when the voltage has a
-governing Sustained candidate. The report's main hierarchy is one voltage assessment heading
+report headings. A valid cache with no selected representative still gets a
+standalone Sustained SDPF incidence section when heatmap images exist. Report
+rebuilding reuses the saved images without regenerating or deleting them; use
+`Rebuild heatmaps` after layout changes, then `Rebuild reports`. The report's
+main hierarchy is one voltage assessment heading
 followed by concise sections such as `Voltage Envelope`, `SFO`, `TOV`,
 `SA`, `RMS`, `Sustained SDPF`, and `Post-event Stress`; RMS is always first
 among the analysis sections when it is enabled.
@@ -521,6 +569,9 @@ Voltage_envelope/
     Resonance_Checks.xlsx
     Sustained_SDpf.json
     Sustained_SDpf_summary.xlsx
+Dashboards/Envelope/<scope>/
+  LGp.csv                  # optional per-case/bus dashboard envelope data
+  LLp.csv
 Plots/Plot_batch/
 Plots/Generated/<scope>/
 Reports/<scope>/
@@ -535,11 +586,27 @@ automation support; do not create a second formatting system.
 Settings are edited in the dedicated dialog and committed to the session when
 the dialog is accepted. Project-specific values are kept per project. In
 particular, heatmap set names/order/grouping/splitting/layout, Sustained SDPF
-limit overrides, Sustained SDPF physical duration, the three Sustained SDPF
-representative-ranking checkboxes, envelope duration mode, chart axes, exclusions, and worker
-mode must survive closing and reopening Settings; changing a ranking checkbox
-does not invalidate the engineering result cache, and changing a heatmap layout
-does not require another project scan.
+limit overrides, the three Sustained SDPF representative-ranking checkboxes,
+chart X-axis overrides, voltage `Um` overrides, exclusions, the incremental
+run-data cache, and optional `LGp.csv`/`LLp.csv` generation belong to the active
+project. The CSV option is off by default; when enabled it runs with the
+envelope build and preserves existing files when disabled. Shared settings include worker
+mode, envelope build thresholds/timing, chart presentation and Y limits, event
+times, Sustained SDPF minimum duration, and resonance thresholds. Project
+frequency uses `Input_Data!B16` by default, with a project-specific **Auto from
+Input_Data!B16** checkbox and a saved per-project manual fallback when disabled.
+Waveform zero-crossing detection is still tried first. The shared fallback is
+editable and used only when the selected project fallback is unavailable.
+The Settings dialog groups project-specific and shared controls separately and
+identifies the active project once above the tabs instead of appending scope
+tags to every label. Changing a ranking checkbox does not invalidate the
+engineering result cache, and changing a heatmap layout does not require
+another project scan.
+
+The **PNI cases -- combine subsystem projects** case-layout option is also
+project-specific and defaults off. It enables the nested case/run/member-file
+mapping described above; changing it invalidates that project's scan and
+envelope identities and refreshes its project scan.
 
 The **Cache analyzed run data** checkbox is also project-specific, defaults on
 when absent, and is persisted in the project's `.state/analysis_cache.json`.
@@ -651,9 +718,9 @@ $env:TEMP = "$PWD\.tmp"
 ..\.conda\pscad-results-analysis\python.exe -m pytest -q -o cache_dir=.tmp\pytest_cache
 ```
 
-The latest recorded local source-level validation for this snapshot passed
-**297 tests**. Run the command and report its actual result rather than relying
-on the number. Also run the dependency import smoke check when packaging/setup
+The test suite changes over time, so there is no fixed expected test count.
+Run the command and report its actual result; see `docs/CURRENT_CONTEXT.md`
+for the latest recorded validation status. Also run the dependency import smoke check when packaging/setup
 is touched, and `Create_executable.bat` only when the executable itself is
 being validated.
 

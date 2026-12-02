@@ -246,12 +246,12 @@ def test_sustained_sdpf_settings_use_physical_duration() -> None:
     from results_analysis_app.sustained_sdpf import SustainedSDPFSettings
 
     settings = SustainedSDPFSettings(enabled=True)
-    assert settings.duration_ms == 30.0
-    assert settings.effective_duration(60.0) == 0.03
+    assert settings.duration_ms == 20.0
+    assert settings.effective_duration(60.0) == 0.02
     assert SustainedSDPFSettings.from_mapping({"duration_ms": 1.5}).duration_ms == 1.5
-    assert SustainedSDPFSettings.from_mapping({"duration_ms": 0}).duration_ms == 30.0
+    assert SustainedSDPFSettings.from_mapping({"duration_ms": 0}).duration_ms == 20.0
     assert settings.required_cycles(60.0) == 2
-    assert settings.required_cycles(50.0) == 2
+    assert settings.required_cycles(50.0) == 1
 
 
 def test_sustained_sdpf_sustained_t_rejects_a_short_internal_spike() -> None:
@@ -822,6 +822,59 @@ def test_sustained_sdpf_summary_is_ranked_per_mm_and_keeps_phase_detail(tmp_path
     workbook.close()
 
 
+def test_sustained_summary_sheet_reuses_font_objects(monkeypatch) -> None:
+    import openpyxl.styles
+    from openpyxl import Workbook
+
+    from results_analysis_app.sustained_sdpf import _summary_sheet
+
+    original_font = openpyxl.styles.Font
+    font_calls = 0
+
+    def counted_font(*args, **kwargs):
+        nonlocal font_calls
+        font_calls += 1
+        return original_font(*args, **kwargs)
+
+    monkeypatch.setattr(openpyxl.styles, "Font", counted_font)
+    workbook = Workbook()
+    _summary_sheet(
+        workbook,
+        "Summary",
+        ["First", "Second"],
+        [[index, f"value-{index}"] for index in range(100)],
+        "SummaryRows",
+        context=(("Scope", "Full"), ("Result version", 19)),
+    )
+
+    worksheet = workbook["Summary"]
+    assert font_calls == 3
+    assert worksheet["A1"].font.name == "Arial"
+    assert worksheet["A1"].font.bold
+    assert worksheet["A2"].font.bold
+    assert (
+        worksheet["B2"].font.name,
+        worksheet["B2"].font.bold,
+        worksheet["B2"].font.italic,
+    ) == (
+        worksheet["A6"].font.name,
+        worksheet["A6"].font.bold,
+        worksheet["A6"].font.italic,
+    )
+    assert worksheet["A5"].font.bold
+    assert (
+        worksheet["A6"].font.name,
+        worksheet["A6"].font.bold,
+        worksheet["A6"].font.italic,
+    ) == (
+        worksheet["B6"].font.name,
+        worksheet["B6"].font.bold,
+        worksheet["B6"].font.italic,
+    )
+    assert worksheet["A6"].font.name == "Arial"
+    workbook.close()
+
+
 def test_sustained_sdpf_invalid_limit_rows_are_reported(tmp_path) -> None:
     from openpyxl import Workbook
 
@@ -1185,6 +1238,105 @@ def test_sustained_source_manifest_is_relative_and_scope_limited(tmp_path) -> No
     assert "Case_folder/Selected.if18/CB_0001.out" in paths
     assert "Case_folder/Other.if18/Other_r00001_01.out" not in paths
     assert all(not path.startswith(str(tmp_path)) for path in paths)
+
+
+def test_compact_source_entries_use_scandir_metadata_and_preserve_freshness(
+    tmp_path, monkeypatch
+) -> None:
+    from pathlib import Path
+
+    from results_analysis_app.sustained_sdpf import (
+        SOURCE_MANIFEST_VERSION,
+        _compact_source_entries,
+        _compact_source_manifest_current,
+        make_signature,
+    )
+
+    source_root = tmp_path / "Case"
+    source_root.mkdir()
+    (source_root / "Run01.inf").write_text("inf-data", encoding="utf-8")
+    (source_root / "Run01.OUT").write_text("out-data", encoding="utf-8")
+    (source_root / ".hidden.inf").write_text("hidden", encoding="utf-8")
+    (source_root / "Directory.out").mkdir()
+    (source_root / "ignored.txt").write_text("ignore", encoding="utf-8")
+
+    source_paths = [
+        *sorted(source_root.glob("*.inf")),
+        *sorted(source_root.glob("*.out")),
+    ]
+    expected = [
+        [
+            path.relative_to(tmp_path).as_posix(),
+            path.stat().st_size,
+            path.stat().st_mtime_ns,
+        ]
+        for path in source_paths
+    ]
+    expected.sort(key=lambda item: str(item[0]).casefold())
+    tracked_paths = set(source_paths)
+    original_stat = Path.stat
+
+    def reject_source_path_stat(path, *args, **kwargs):
+        if path in tracked_paths:
+            raise AssertionError("scanned source metadata should come from DirEntry.stat")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", reject_source_path_stat)
+    actual = _compact_source_entries(tmp_path, [source_root], include_static=False)
+    assert actual == expected
+
+    manifest = {
+        "version": SOURCE_MANIFEST_VERSION,
+        "roots": ["Case"],
+        "include_static": False,
+        "fingerprint": make_signature({"files": expected}),
+    }
+    assert _compact_source_manifest_current(manifest, tmp_path)
+
+    (source_root / "Run01.OUT").write_text("out-data changed", encoding="utf-8")
+    assert not _compact_source_manifest_current(manifest, tmp_path)
+
+
+def test_compact_signature_inputs_memoize_paths_across_voltages(tmp_path, monkeypatch) -> None:
+    from pathlib import Path
+
+    import results_analysis_app.sustained_sdpf as sustained_sdpf
+
+    files = [["Case/Run01.inf", 12, 34], ["Case/Run01.out", 56, 78]]
+    signature_inputs = {
+        voltage: {"files": list(files), "heatmap_case_names": ["Case"]}
+        for voltage in ("66", "161", "230")
+    }
+    normalized_paths: list[Path] = []
+    original_relative_path = sustained_sdpf._source_relative_path
+
+    def counted_relative_path(root, path):
+        normalized_paths.append(path)
+        return original_relative_path(root, path)
+
+    monkeypatch.setattr(sustained_sdpf, "_source_relative_path", counted_relative_path)
+    normalized, manifest = sustained_sdpf._compact_signature_inputs(
+        signature_inputs, tmp_path
+    )
+
+    expected_paths = {
+        tmp_path / "Case",
+        tmp_path / "Case" / "Run01.inf",
+        tmp_path / "Case" / "Run01.out",
+    }
+    assert normalized == {
+        voltage: {"heatmap_case_names": ["Case"]}
+        for voltage in ("66", "161", "230")
+    }
+    assert normalized_paths.count(tmp_path / "Case") == 1
+    assert normalized_paths.count(tmp_path / "Case" / "Run01.inf") == 1
+    assert normalized_paths.count(tmp_path / "Case" / "Run01.out") == 1
+    assert set(normalized_paths) == expected_paths
+    assert manifest is not None
+    assert manifest["roots"] == ["Case"]
+    assert manifest["fingerprint"] == sustained_sdpf.make_signature(
+        {"files": [["Case/Run01.inf", 12, 34], ["Case/Run01.out", 56, 78]]}
+    )
 
 
 def test_sustained_sdpf_persists_one_shared_manifest_for_identical_voltages(tmp_path) -> None:

@@ -17,6 +17,7 @@ from typing import Any, Iterable, Mapping
 
 from results_analysis_app.project_config import normalize_voltage
 from results_analysis_app import real_rms
+from pscad_plotter_app_v3.services.project_conventions import resolve_inf_path_for_group
 
 RMS_QUANTITIES = ("LG", "LL")
 RMS_BATCH_EVENTS = {"LG": "RMS_LG", "LL": "RMS_LL"}
@@ -419,7 +420,10 @@ def select_rms_rows(
 def apply_real_rms_to_selections(
     selections: Iterable[RMSSelection],
     *,
-    run_index: Mapping[str, Mapping[int, Path]],
+    run_index: Mapping[
+        str,
+        Mapping[int, Path | tuple[Path, ...]],
+    ],
     frequency_hz: float | None = None,
     check_cancel: Callable[[], None] | None = None,
     log: Callable[[str], None] | None = None,
@@ -453,26 +457,38 @@ def apply_real_rms_to_selections(
         str(case_name).casefold(): runs
         for case_name, runs in run_index.items()
     }
-    groups_by_source: dict[tuple[str, int], tuple[str, set[str]]] = {}
+    groups_by_source: dict[tuple[str, int, Path], tuple[str, set[str]]] = {}
+    missing_paths = 0
+    failure_samples: list[str] = []
     for selection in selected:
-        source_key = (selection.case_name.casefold(), int(selection.run_number))
+        case_key = selection.case_name.casefold()
+        run_number = int(selection.run_number)
+        source = case_index.get(case_key, {}).get(run_number)
+        if source is None:
+            missing_paths += 1
+            continue
+        try:
+            inf_path = resolve_inf_path_for_group(source, selection.element_name)
+        except (FileNotFoundError, ValueError, OSError) as exc:
+            missing_paths += 1
+            if len(failure_samples) < 3:
+                failure_samples.append(
+                    f"{selection.case_name} Run {run_number} {selection.element_name}: "
+                    f"{type(exc).__name__}: {exc}"
+                )
+            continue
+        source_key = (case_key, run_number, inf_path)
         if source_key not in groups_by_source:
             groups_by_source[source_key] = (selection.case_name, set())
         groups_by_source[source_key][1].add(selection.element_name)
 
     computed: dict[tuple[str, int, str, str], real_rms.RealRMSResult] = {}
     computed_sources: set[tuple[str, int]] = set()
-    missing_paths = 0
     failed_sources = 0
-    failure_samples: list[str] = []
     quantities = sorted({selection.quantity for selection in selected})
-    for (case_key, run_number), (case_name, group_labels) in groups_by_source.items():
+    for (case_key, run_number, inf_path), (case_name, group_labels) in groups_by_source.items():
         if check_cancel is not None:
             check_cancel()
-        inf_path = case_index.get(case_key, {}).get(run_number)
-        if inf_path is None:
-            missing_paths += 1
-            continue
         try:
             group_results = real_rms.compute_groups_real_rms(
                 inf_path,

@@ -19,6 +19,7 @@ from results_analysis_app import sustained_sdpf
 from results_analysis_app.models import DashboardFigure, ScopeEntry
 from results_analysis_app.project_config import (
     VoltageConfig,
+    canonical_voltage_key,
     discover_voltage_data,
     input_data_workbook,
     load_project_timing,
@@ -115,7 +116,7 @@ class ProjectScan:
     nonconv_cases: list[NonConvergentCase] = field(default_factory=list)
     high_voltage_exclusions: list[HighVoltageExclusion] = field(default_factory=list)
     high_voltage_log_measurements: list[HighVoltageMeasurement] = field(default_factory=list)
-    fault_types_by_run: dict[int, str] = field(default_factory=dict)
+    fault_types_by_case_run: dict[tuple[str, int], str] = field(default_factory=dict)
     available_voltages: list[str] = field(default_factory=list)
     voltage_configs: dict[str, VoltageConfig] = field(default_factory=dict)
     sustained_sdpf_limits: dict[str, sustained_sdpf.SDPFVoltageLimits] = field(default_factory=dict)
@@ -243,11 +244,16 @@ def project_output_manifest(project_root: str | Path) -> dict[str, Any]:
     }
 
 
-def project_scan_manifest(project_root: str | Path) -> dict[str, Any]:
+def project_scan_manifest(
+    project_root: str | Path,
+    *,
+    pni_case_mode: bool = False,
+) -> dict[str, Any]:
     """Return metadata for files that can change an opening project scan."""
     root = Path(project_root).resolve()
     manifest: dict[str, Any] = {
         "exists": root.is_dir(),
+        "pni_case_mode": bool(pni_case_mode),
         "files": [],
         "high_voltage_files": [],
         **project_output_manifest(root),
@@ -324,7 +330,9 @@ def project_scan_manifest(project_root: str | Path) -> dict[str, Any]:
             for entry in inf_entries:
                 add_entry(entry)
                 path = Path(entry.path)
-                if log_cases and _case_name_from_inf(path).casefold() in log_cases:
+                if log_cases and _case_name_from_inf(
+                    path, pni_case_mode=pni_case_mode
+                ).casefold() in log_cases:
                     matching_stems.append(path.stem.casefold())
 
             for entry in directory_entries:
@@ -349,25 +357,36 @@ def project_scan_manifest(project_root: str | Path) -> dict[str, Any]:
     return manifest
 
 
-def _case_name_from_inf(path: Path) -> str:
+def _case_name_from_inf(path: Path, *, pni_case_mode: bool = False) -> str:
     try:
-        return case_run_from_inf_path(path)[0]
+        return case_run_from_inf_path(path, pni_case_mode=pni_case_mode)[0]
     except ValueError:
         return path.stem
 
 
-def _case_infos_from_inf_paths(inf_paths: list[Path]) -> list[CaseInfo]:
+def _case_infos_from_inf_paths(
+    inf_paths: list[Path],
+    *,
+    pni_case_mode: bool = False,
+) -> list[CaseInfo]:
     cases: dict[str, CaseInfo] = {}
     for inf_path in inf_paths:
-        name = _case_name_from_inf(inf_path)
+        name = _case_name_from_inf(inf_path, pni_case_mode=pni_case_mode)
         cases.setdefault(name.casefold(), CaseInfo(name=name, inf_path=inf_path))
     return sorted(cases.values(), key=lambda item: item.name.casefold())
 
 
-def _collect_case_infos_and_inf_paths(project_root: Path) -> tuple[list[CaseInfo], list[Path]]:
+def _collect_case_infos_and_inf_paths(
+    project_root: Path,
+    *,
+    pni_case_mode: bool = False,
+) -> tuple[list[CaseInfo], list[Path]]:
     case_root = project_root / "Case_folder"
     inf_paths = _non_temp_files(case_root, "*.inf")
-    return _case_infos_from_inf_paths(inf_paths), inf_paths
+    return _case_infos_from_inf_paths(
+        inf_paths,
+        pni_case_mode=pni_case_mode,
+    ), inf_paths
 
 
 def _as_text(value: Any) -> str:
@@ -412,11 +431,16 @@ def _raw_high_voltage_measurements_for_inf(
     buses: set[str],
     voltage_by_bus: dict[str, str],
     check_cancel: Callable[[], None] | None = None,
+    *,
+    pni_case_mode: bool = False,
 ) -> tuple[list[HighVoltageMeasurement], list[str]]:
     if check_cancel is not None:
         check_cancel()
     try:
-        case, run = case_run_from_inf_path(inf_path)
+        case, run = case_run_from_inf_path(
+            inf_path,
+            pni_case_mode=pni_case_mode,
+        )
     except ValueError:
         return [], []
     channels_by_file: dict[Path, list[tuple[int, str, str, str]]] = defaultdict(list)
@@ -493,19 +517,23 @@ def _collect_nonconv_cases(
     nonconv_cb_iip_limit: float | None = None,
     nonconv_cb_iir_limit: float | None = None,
     fault_types_future=None,
+    pni_case_mode: bool = False,
 ) -> tuple[list[NonConvergentCase], list[str]]:
     from results_analysis_app.voltage_envelope import find_non_convergent_cases_for_project
 
     try:
-        fault_types_by_run = fault_types_future.result() if fault_types_future is not None else None
+        fault_types_by_case_run = (
+            fault_types_future.result() if fault_types_future is not None else None
+        )
     except Exception:
-        fault_types_by_run = None
+        fault_types_by_case_run = None
     rows = []
     records, warnings = find_non_convergent_cases_for_project(
         project_root,
         nonconv_cb_iip_limit,
         nonconv_cb_iir_limit,
-        fault_types_by_run=fault_types_by_run,
+        fault_types_by_case_run=fault_types_by_case_run,
+        pni_case_mode=pni_case_mode,
     )
     for record in records:
         run = _as_int(record.get("Run"))
@@ -527,10 +555,13 @@ def _collect_nonconv_cases(
     return rows, warnings
 
 
-def _collect_fault_types_by_run(project_root: Path) -> dict[int, str]:
+def _collect_fault_types_by_case_run(
+    project_root: Path,
+    pni_case_mode: bool = False,
+) -> dict[tuple[str, int], str]:
     from results_analysis_app.voltage_envelope import read_project_fault_types
 
-    return read_project_fault_types(project_root)
+    return read_project_fault_types(project_root, pni_case_mode=pni_case_mode)
 
 
 def _read_xlsx_sheet_rows(path: Path, sheet_name: str) -> list[dict[str, Any]]:
@@ -561,6 +592,7 @@ def _read_xlsx_sheet_rows(path: Path, sheet_name: str) -> list[dict[str, Any]]:
 
 def _collect_high_voltage_exclusions(project_root: Path) -> tuple[list[HighVoltageExclusion], list[str]]:
     envelope_root = project_root / "Voltage_envelope"
+    voltage_configs = load_voltage_configs(project_root, um_overrides={})
     rows: list[HighVoltageExclusion] = []
     warnings: list[str] = []
     seen: set[tuple[str, str, int, str, str]] = set()
@@ -586,6 +618,7 @@ def _collect_high_voltage_exclusions(project_root: Path) -> tuple[list[HighVolta
         )
     ]
     for voltage, workbook_path in selected_workbooks:
+        voltage = canonical_voltage_key(voltage, voltage_configs)
         try:
             records = _read_xlsx_sheet_rows(workbook_path, "High voltage exclusions")
         except (OSError, BadZipFile, KeyError, ValueError) as exc:
@@ -631,6 +664,7 @@ def _scan_high_voltage_measurements_from_pscad_log(
     *,
     inf_paths: Iterable[Path] | None = None,
     check_cancel: Callable[[], None] | None = None,
+    pni_case_mode: bool = False,
 ) -> tuple[list[HighVoltageMeasurement], list[str]]:
     if check_cancel is not None:
         check_cancel()
@@ -665,7 +699,10 @@ def _scan_high_voltage_measurements_from_pscad_log(
         if check_cancel is not None:
             check_cancel()
         try:
-            case, _run = case_run_from_inf_path(inf_path)
+            case, _run = case_run_from_inf_path(
+                inf_path,
+                pni_case_mode=pni_case_mode,
+            )
         except ValueError:
             continue
         buses = case_buses_by_case.get(case)
@@ -685,6 +722,7 @@ def _scan_high_voltage_measurements_from_pscad_log(
                     buses,
                     voltage_by_bus,
                     check_cancel,
+                    pni_case_mode=pni_case_mode,
                 ): inf_path
                 for inf_path, buses in matched_inf_paths
             }
@@ -709,19 +747,23 @@ def high_voltage_exclusions_from_measurements(
     high_voltage_limit_factor: float,
     um_overrides: dict[str, float] | None = None,
 ) -> tuple[list[HighVoltageExclusion], list[str]]:
-    configs = load_voltage_configs(project_root, um_overrides=um_overrides)
+    try:
+        configs = load_voltage_configs(project_root, um_overrides=um_overrides)
+    except ValueError as exc:
+        return [], [f"Could not apply PSCAD-log high-voltage limits: {exc}"]
     limit_factor = high_voltage_limit_factor if high_voltage_limit_factor > 0 else 1.0
     missing_um: set[str] = set()
     grouped: dict[tuple[str, str, int, str], dict[str, Any]] = {}
     for item in measurements:
-        config = configs.get(item.voltage)
+        voltage = canonical_voltage_key(item.voltage, configs)
+        config = configs.get(voltage)
         if config is None:
-            missing_um.add(item.voltage)
+            missing_um.add(voltage)
             continue
         limit = limit_factor * config.um * math.sqrt(2.0)
         if item.max_abs <= limit:
             continue
-        key = (item.voltage, item.case, item.run, item.bus)
+        key = (voltage, item.case, item.run, item.bus)
         value = grouped.setdefault(
             key,
             {
@@ -810,6 +852,7 @@ def refresh_high_voltage_log_scan(
     um_overrides: dict[str, float] | None = None,
     *,
     check_cancel: Callable[[], None] | None = None,
+    pni_case_mode: bool = False,
 ) -> list[str]:
     warnings: list[str] = []
     if _pscad_log_path(scan.path) is None:
@@ -819,6 +862,7 @@ def refresh_high_voltage_log_scan(
             _scan_high_voltage_measurements_from_pscad_log(
                 scan.path,
                 check_cancel=check_cancel,
+                pni_case_mode=pni_case_mode,
             )
         )
     warnings.extend(
@@ -837,11 +881,13 @@ def scan_high_voltage_from_pscad_log(
     um_overrides: dict[str, float] | None = None,
     *,
     check_cancel: Callable[[], None] | None = None,
+    pni_case_mode: bool = False,
 ) -> tuple[list[HighVoltageExclusion], list[str]]:
     root = Path(project_root).resolve()
     measurements, warnings = _scan_high_voltage_measurements_from_pscad_log(
         root,
         check_cancel=check_cancel,
+        pni_case_mode=pni_case_mode,
     )
     rows, config_warnings = high_voltage_exclusions_from_measurements(
         root,
@@ -974,6 +1020,7 @@ def scan_project(
     high_voltage_limit_factor: float = 1.0,
     voltage_um_overrides: dict[str, float] | None = None,
     check_cancel: Callable[[], None] | None = None,
+    pni_case_mode: bool = False,
 ) -> ProjectScan:
     project_root = Path(path).resolve()
     scan = ProjectScan(path=project_root, exists=project_root.is_dir())
@@ -982,7 +1029,10 @@ def scan_project(
         scan.messages.append(f"Project folder does not exist: {project_root}")
         return scan
 
-    scan.case_infos, inf_paths = _collect_case_infos_and_inf_paths(project_root)
+    scan.case_infos, inf_paths = _collect_case_infos_and_inf_paths(
+        project_root,
+        pni_case_mode=pni_case_mode,
+    )
     dashboard_root = project_root / "Dashboards"
     envelope_root = project_root / "Voltage_envelope"
     generated_root = project_root / "Plots" / "Generated"
@@ -991,8 +1041,9 @@ def scan_project(
 
     with ThreadPoolExecutor(max_workers=8) as executor:
         fault_types_future = executor.submit(
-            _collect_fault_types_by_run,
+            _collect_fault_types_by_case_run,
             project_root,
+            pni_case_mode,
         )
         futures = {
             "has_result_files": executor.submit(_has_non_temp_file, results_dir, "*.csv"),
@@ -1002,8 +1053,9 @@ def scan_project(
                 nonconv_cb_iip_limit,
                 nonconv_cb_iir_limit,
                 fault_types_future,
+                pni_case_mode,
             ),
-            "fault_types_by_run": fault_types_future,
+            "fault_types_by_case_run": fault_types_future,
             "has_dashboards": executor.submit(_has_dashboard_files, dashboard_root),
             "dashboard_figures": executor.submit(scan_dashboard_figures, project_root),
             "has_envelopes": executor.submit(_has_non_temp_file, envelope_root, "*.xlsx"),
@@ -1020,6 +1072,7 @@ def scan_project(
                 project_root,
                 inf_paths=inf_paths,
                 check_cancel=check_cancel,
+                pni_case_mode=pni_case_mode,
             )
         has_result_files = bool(futures["has_result_files"].result())
         try:
@@ -1028,7 +1081,7 @@ def scan_project(
         except Exception as exc:
             scan.messages.append(f"Could not scan NonConv proposals: {exc}")
         try:
-            scan.fault_types_by_run = futures["fault_types_by_run"].result()
+            scan.fault_types_by_case_run = futures["fault_types_by_case_run"].result()
         except Exception as exc:
             scan.messages.append(f"Could not scan fault types: {exc}")
         scan.has_dashboards = futures["has_dashboards"].result()

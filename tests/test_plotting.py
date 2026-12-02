@@ -239,6 +239,37 @@ def test_create_plot_batches_reads_base_envelope_workbook(tmp_path, monkeypatch)
     )
 
 
+def test_create_plot_batches_uses_project_frequency_for_rms(tmp_path, monkeypatch) -> None:
+    from types import SimpleNamespace
+
+    from results_analysis_app import analysis_engine
+
+    captured: dict[str, object] = {}
+
+    def select_rows(*_args, **kwargs):
+        captured.update(kwargs)
+        return []
+
+    monkeypatch.setattr(
+        analysis_engine.rms_analysis,
+        "select_rms_rows_from_catalog",
+        select_rows,
+    )
+
+    outputs = analysis_engine.create_plot_batches(
+        tmp_path,
+        [],
+        ["66"],
+        [],
+        rms_settings={"enabled": True, "quantities": ["LG"], "elements": ["MM_66_A"]},
+        rms_catalog_context=SimpleNamespace(catalog=object(), run_index={}),
+        rms_frequency_hz=55.0,
+    )
+
+    assert outputs == []
+    assert captured["frequency_hz"] == 55.0
+
+
 def test_create_plot_batches_can_disable_automatic_excel_exports(tmp_path, monkeypatch) -> None:
     from results_analysis_app import analysis_engine
     from results_analysis_app.models import ScopeEntry
@@ -319,6 +350,84 @@ def test_event_only_render_does_not_rebuild_or_clear_sustained_heatmaps(tmp_path
         [ScopeEntry.full()],
         ["SFO"],
     )
+
+
+def test_rebuild_heatmaps_forces_a_fresh_render(tmp_path, monkeypatch) -> None:
+    from results_analysis_app import actions, analysis_engine
+    from results_analysis_app.models import ScopeEntry
+
+    calls = []
+    monkeypatch.setattr(
+        analysis_engine,
+        "render_sustained_heatmaps",
+        lambda *args, **kwargs: calls.append((args, kwargs)),
+    )
+
+    actions.rebuild_heatmaps([tmp_path], [ScopeEntry.full()])
+
+    assert len(calls) == 1
+    assert calls[0][1]["force"] is True
+
+
+def test_analysis_render_builds_heatmaps_without_representative_results(tmp_path, monkeypatch) -> None:
+    from results_analysis_app import analysis_engine, sustained_sdpf
+    from results_analysis_app.models import ScopeEntry
+
+    payload = {"observations": {"66": [{"case": "C1", "run": 1}]}}
+    validation = sustained_sdpf.SustainedSDPFCacheValidation(
+        valid=True,
+        shared_manifest_current=True,
+    )
+    generated = []
+    logs = []
+
+    monkeypatch.setattr(analysis_engine, "_render_plot_batches_direct", lambda *_args, **_kwargs: None)
+    monkeypatch.setattr(
+        analysis_engine.sustained_sdpf_heatmap,
+        "clear_obsolete_heatmap_voltages",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        analysis_engine.sustained_sdpf_heatmap,
+        "generate_heatmap_sets",
+        lambda *args, **kwargs: generated.append((args[2], kwargs["payload"])) or [("Faults", [tmp_path / "map.png"])],
+    )
+
+    analysis_engine.render_plot_batches(
+        tmp_path,
+        [ScopeEntry.full()],
+        [sustained_sdpf.SUSTAINED_SDPF],
+        sustained_sdpf_settings={"enabled": True, "duration_ms": 30.0},
+        sustained_sdpf_heatmap_settings={"enabled": True},
+        sustained_payloads_by_scope={"Full": payload},
+        sustained_cache_validations_by_scope={"Full": validation},
+        log=logs.append,
+    )
+
+    assert generated == [("66", payload)]
+    assert "Sustained heatmaps ready: Full | 66 kV | files=1" in logs
+
+
+def test_clearing_sustained_plots_preserves_incidence_heatmaps(tmp_path) -> None:
+    from results_analysis_app import analysis_engine, sustained_sdpf_heatmap
+
+    project = tmp_path / "Project"
+    heatmap_dir = sustained_sdpf_heatmap.heatmap_output_dir(project, "Full") / "01_Faults"
+    heatmap_dir.mkdir(parents=True)
+    heatmap = heatmap_dir / "MM_66_All_heatmap.png"
+    heatmap.write_bytes(b"keep")
+    plot_dir = analysis_engine._desired_output_dir(
+        project,
+        "Full",
+        "Sustained_SDPF",
+    )
+    plot_dir.mkdir(parents=True)
+    (plot_dir / "stale.png").write_bytes(b"remove")
+
+    analysis_engine._clear_sustained_outputs(project, "Full")
+
+    assert heatmap.is_file()
+    assert not plot_dir.exists()
 
 
 def test_create_plot_batches_marks_sustained_plot_with_standard_tov_window(tmp_path, monkeypatch) -> None:

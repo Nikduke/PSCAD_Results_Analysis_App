@@ -63,10 +63,16 @@ _PROCESS_RENDERER: MatplotlibRenderer | None = None
 _PROCESS_EXPORTER: ExcelExporter | None = None
 
 
-def initialize_plot_process(run_index: dict[str, dict[int, Path]]) -> None:
+def initialize_plot_process(
+    run_index: dict[str, dict[int, Path | tuple[Path, ...]]],
+    pni_case_mode: bool = False,
+) -> None:
     """Create process-local plotting and export state for Windows spawn workers."""
     global _PROCESS_RENDERER, _PROCESS_EXPORTER
-    _PROCESS_RENDERER = MatplotlibRenderer(run_index)
+    _PROCESS_RENDERER = MatplotlibRenderer(
+        run_index,
+        pni_case_mode=pni_case_mode,
+    )
     _PROCESS_EXPORTER = ExcelExporter(_PROCESS_RENDERER)
 
 

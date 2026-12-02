@@ -45,38 +45,43 @@ def ensure_output_tree(
 
 
 def refresh_dashboards(project_root: str | Path, log: LogFn | None = None) -> None:
-    """Refresh all Excel dashboard workbooks in ProjectRoot/Dashboards."""
+    """Refresh Excel dashboard workbooks anywhere under ProjectRoot/Dashboards."""
     dashboard_root = Path(project_root).resolve() / "Dashboards"
     if not dashboard_root.is_dir():
         raise FileNotFoundError(f"Dashboard folder not found: {dashboard_root}")
 
     workbooks = [
         path
-        for pattern in ("*.xlsx", "*.xlsm", "*.xlsb")
-        for path in sorted(dashboard_root.glob(pattern))
-        if not path.name.startswith("~$")
+        for path in sorted(
+            dashboard_root.rglob("*"),
+            key=lambda item: str(item.relative_to(dashboard_root)).casefold(),
+        )
+        if path.is_file()
+        and path.suffix.casefold() in {".xlsx", ".xlsm", ".xlsb"}
+        and not path.name.startswith("~$")
     ]
     if not workbooks:
-        raise FileNotFoundError(f"No dashboard workbooks found in {dashboard_root}")
+        raise FileNotFoundError(f"No dashboard workbooks found under {dashboard_root}")
 
     with excel_app() as excel:
         _log(log, "Starting Microsoft Excel in the background.")
         for workbook_path in workbooks:
-            _log(log, f"Opening dashboard workbook: {workbook_path.name}")
+            workbook_label = workbook_path.relative_to(dashboard_root).as_posix()
+            _log(log, f"Opening dashboard workbook: {workbook_label}")
             workbook = excel.Workbooks.Open(str(workbook_path), UpdateLinks=0, ReadOnly=False)
             try:
-                _log(log, f"Refreshing data connections: {workbook_path.name}")
+                _log(log, f"Refreshing data connections: {workbook_label}")
                 workbook.RefreshAll()
                 try:
-                    _log(log, f"Waiting for Excel queries to finish: {workbook_path.name}")
+                    _log(log, f"Waiting for Excel queries to finish: {workbook_label}")
                     excel.CalculateUntilAsyncQueriesDone()
                 except EXCEL_AUTOMATION_ERRORS as exc:
-                    _log(log, f"Excel query wait skipped: {workbook_path.name} | {exc}")
+                    _log(log, f"Excel query wait skipped: {workbook_label} | {exc}")
                 time.sleep(0.2)
-                _log(log, f"Saving refreshed dashboard: {workbook_path.name}")
+                _log(log, f"Saving refreshed dashboard: {workbook_label}")
                 workbook.Save()
             finally:
-                _log(log, f"Closing dashboard workbook: {workbook_path.name}")
+                _log(log, f"Closing dashboard workbook: {workbook_label}")
                 workbook.Close(SaveChanges=True)
 
 
@@ -118,6 +123,8 @@ def build_voltage_envelopes(
     nonconv_cases_by_project: dict[str, list[Any]] | None = None,
     resonance_settings_by_project: Mapping[str, Mapping[str, object]] | None = None,
     sustained_sdpf_settings_by_project: Mapping[str, Mapping[str, object]] | None = None,
+    envelope_dashboard_csv_enabled_by_project: Mapping[str, bool] | None = None,
+    pni_case_mode_enabled_by_project: Mapping[str, bool] | None = None,
     progress: ProgressFn | None = None,
 ) -> list[Path]:
     """Build scope-aware voltage envelope workbooks for selected projects."""
@@ -199,6 +206,16 @@ def build_voltage_envelopes(
                 voltage_configs=(voltage_configs_by_project or {}).get(project_key),
                 sustained_sdpf_limits_by_voltage=(sustained_sdpf_limits_by_project or {}).get(project_key),
                 nonconv_cases=(nonconv_cases_by_project or {}).get(project_key),
+                create_dashboard_csvs=bool(
+                    (envelope_dashboard_csv_enabled_by_project or {}).get(
+                        project_key, False
+                    )
+                ),
+                pni_case_mode=bool(
+                    (pni_case_mode_enabled_by_project or {}).get(
+                        project_key, False
+                    )
+                ),
                 build_charts=build_charts,
                 progress=project_progress,
             )
@@ -370,9 +387,11 @@ def create_plot_batches(
     resonance_settings_by_project: Mapping[str, Mapping[str, object]] | None = None,
     sustained_sdpf_settings_by_project: Mapping[str, Mapping[str, object]] | None = None,
     rms_catalog_context_by_project: Mapping[str, Any] | None = None,
+    project_timing_by_project: Mapping[str, Mapping[str, Any]] | None = None,
     rms_selections_by_project: Mapping[
         str, Iterable[rms_analysis.RMSSelection]
     ] | None = None,
+    pni_case_mode_enabled_by_project: Mapping[str, bool] | None = None,
     progress: ProgressFn | None = None,
 ) -> list[Path]:
     """Create scope/event plot batch workbooks from existing envelope workbooks."""
@@ -415,7 +434,13 @@ def create_plot_batches(
                 sustained_cache_validations_by_scope=sustained_cache_validations_by_scope,
                 rms_settings=(rms_settings_by_project or {}).get(str(root)),
                 rms_catalog_context=(rms_catalog_context_by_project or {}).get(str(root)),
+                rms_frequency_hz=(
+                    (project_timing_by_project or {}).get(str(root), {}).get("frequency")
+                ),
                 rms_selections=(rms_selections_by_project or {}).get(str(root)),
+                pni_case_mode=bool(
+                    (pni_case_mode_enabled_by_project or {}).get(str(root), False)
+                ),
             )
         )
         if progress is not None:
@@ -445,6 +470,7 @@ def render_plot_batches(
     resonance_settings_by_project: Mapping[str, Mapping[str, object]] | None = None,
     sustained_sdpf_settings_by_project: Mapping[str, Mapping[str, object]] | None = None,
     rms_catalog_context_by_project: Mapping[str, Any] | None = None,
+    pni_case_mode_enabled_by_project: Mapping[str, bool] | None = None,
     progress: ProgressFn | None = None,
 ) -> None:
     """Render existing scope/event plot batches into generated plot folders."""
@@ -500,6 +526,9 @@ def render_plot_batches(
             sustained_cache_validations_by_scope=sustained_cache_validations_by_scope,
             rms_settings=rms_by_project.get(str(root)),
             rms_catalog_context=(rms_catalog_context_by_project or {}).get(str(root)),
+            pni_case_mode=bool(
+                (pni_case_mode_enabled_by_project or {}).get(str(root), False)
+            ),
         )
         if progress is not None:
             progress(index, len(roots), f"Rendered plot batches: {root.name}")
@@ -536,6 +565,7 @@ def rebuild_heatmaps(
             sustained_sdpf_settings=root_sustained_settings,
             sustained_sdpf_heatmap_settings=(sustained_sdpf_heatmap_settings_by_project or {}).get(str(root)),
             event_times=event_times,
+            force=True,
         )
         if progress is not None:
             progress(index, len(roots), f"Rebuilt heatmaps: {root.name}")
@@ -585,6 +615,8 @@ def run_analysis_pipeline(
     rms_catalog_context_by_project: Mapping[str, Any] | None = None,
     resonance_settings_by_project: Mapping[str, Mapping[str, object]] | None = None,
     sustained_sdpf_settings_by_project: Mapping[str, Mapping[str, object]] | None = None,
+    envelope_dashboard_csv_enabled_by_project: Mapping[str, bool] | None = None,
+    pni_case_mode_enabled_by_project: Mapping[str, bool] | None = None,
     progress: ProgressFn | None = None,
 ) -> list[Path]:
     """Run the connected analysis path end to end for selected projects/scopes."""
@@ -658,6 +690,10 @@ def run_analysis_pipeline(
             voltage_configs_by_project=voltage_configs_by_project,
             sustained_sdpf_limits_by_project=sustained_sdpf_limits_by_project,
             nonconv_cases_by_project=nonconv_cases_by_project,
+            envelope_dashboard_csv_enabled_by_project=(
+                envelope_dashboard_csv_enabled_by_project
+            ),
+            pni_case_mode_enabled_by_project=pni_case_mode_enabled_by_project,
             log=log,
             check_cancel=check_cancel,
             progress=stage_progress,
@@ -671,20 +707,28 @@ def run_analysis_pipeline(
         if progress is not None:
             progress(progress_completed, progress_total, f"Preparing analysis data: {root.name}")
         rms_catalog_context = (rms_catalog_context_by_project or {}).get(project_key)
+        pni_case_mode = bool(
+            (pni_case_mode_enabled_by_project or {}).get(project_key, False)
+        )
         rms_selections: list[rms_analysis.RMSSelection] | None = None
         parsed_rms_settings = rms_analysis.normalize_rms_settings(
             (rms_settings_by_project or {}).get(project_key)
         )
-        if parsed_rms_settings["enabled"] and parsed_rms_settings["elements"]:
+        if (
+            pni_case_mode
+            or (parsed_rms_settings["enabled"] and parsed_rms_settings["elements"])
+        ):
             if (
                 rms_catalog_context is None
                 or not rms_catalog_context.mm_results_are_current()
+                or bool(rms_catalog_context.context.pni_case_mode) != pni_case_mode
             ):
                 rms_started = time.perf_counter()
                 rms_catalog_context = analysis_engine.load_plotter_catalog(
                     root,
                     log,
                     check_cancel,
+                    pni_case_mode=pni_case_mode,
                 )
                 _log(log, f"RMS catalog preparation finished: {time.perf_counter() - rms_started:.1f}s")
             rms_selections = rms_analysis.select_rms_rows_from_catalog(
@@ -754,6 +798,7 @@ def run_analysis_pipeline(
                 if rms_catalog_context is not None
                 else None
             ),
+            pni_case_mode_enabled_by_project={project_key: pni_case_mode},
             rms_selections_by_project=(
                 {project_key: rms_selections}
                 if rms_selections is not None
@@ -788,6 +833,7 @@ def run_analysis_pipeline(
                 if rms_catalog_context is not None
                 else None
             ),
+            pni_case_mode_enabled_by_project={project_key: pni_case_mode},
             log=log,
             check_cancel=check_cancel,
             progress=stage_progress,
@@ -824,6 +870,7 @@ def run_analysis_pipeline(
                     if rms_selections is not None
                     else None
                 ),
+                pni_case_mode_enabled_by_project={project_key: pni_case_mode},
                 log=log,
                 check_cancel=check_cancel,
             )

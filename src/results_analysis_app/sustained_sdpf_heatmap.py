@@ -20,7 +20,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, TypeAlias
 
-from results_analysis_app import sustained_sdpf
+from results_analysis_app import storage, sustained_sdpf
 from results_analysis_app.common import as_bool
 
 HEATMAP_EVENT = "Sustained_SDPF_Heatmap"
@@ -55,6 +55,7 @@ HEATMAP_MARGIN_COLORS = ("#FFF0B3", "#FFD166", "#F2B134", "#C98200")
 # subplot padding, and ``bbox_inches='tight'``) makes every rendered figure
 # use the same predictable coordinate system.
 HEATMAP_RENDER_DPI = 150
+HEATMAP_RENDER_CACHE_VERSION = 1
 HEATMAP_LEFT_MARGIN_IN = 1.35
 HEATMAP_RIGHT_MARGIN_IN = 0.30
 HEATMAP_TOP_MARGIN_IN = 0.22
@@ -454,32 +455,9 @@ def case_name_tokens(case_name: str) -> tuple[_TokenValue, ...]:
     return tuple(values)
 
 
-def _fault_value_for_case(
-    case: str,
-    fault_types: Mapping[Any, Any] | None,
-) -> str:
-    if not isinstance(fault_types, Mapping):
-        return ""
-    value = fault_types.get(case)
-    if value is None:
-        value = fault_types.get(case.casefold())
-    if value is None:
-        # Support the existing (Case, Run) metadata mapping without requiring a
-        # second parser in the settings layer.
-        values = [
-            raw
-            for key, raw in fault_types.items()
-            if isinstance(key, tuple) and key and str(key[0]).casefold() == case.casefold()
-        ]
-        value = next((raw for raw in values if _clean_group(raw)), "")
-    value = _clean_group(value)
-    return "" if value.casefold() in {"nan", "none"} else value
-
-
 def metadata_from_cases(
     case_names: Iterable[str],
     fault_types: Mapping[Any, Any] | None = None,
-    fault_types_by_run: Mapping[Any, Any] | None = None,
 ) -> HeatmapMetadata:
     """Build grouping choices from observed case names and optional fault metadata."""
     names: list[str] = []
@@ -528,17 +506,13 @@ def metadata_from_cases(
         ]
         varying_labels[key] = f"{label} — {', '.join(display_values)}"
     fault_values = []
-    for raw in (fault_types_by_run or {}).values():
+    for raw in (fault_types or {}).values():
         value = _clean_group(raw)
         if (
             value
             and value.casefold() not in {"nan", "none"}
             and value.casefold() not in {item.casefold() for item in fault_values}
         ):
-            fault_values.append(value)
-    for name in names:
-        value = _fault_value_for_case(name, fault_types)
-        if value and value.casefold() not in {item.casefold() for item in fault_values}:
             fault_values.append(value)
     return HeatmapMetadata(
         tuple(names),
@@ -1108,6 +1082,213 @@ def heatmap_set_output_dir(
     return heatmap_output_dir(project_root, scope_folder) / heatmap_set_folder_name(index, name)
 
 
+def _heatmap_output_manifest(
+    project_root: str | Path,
+    scope_folder: str,
+    voltage: str,
+) -> list[dict[str, Any]] | None:
+    project_path = Path(project_root).resolve()
+    output_root = heatmap_output_dir(project_path, scope_folder)
+    if not output_root.is_dir():
+        return []
+    pattern = f"MM_{_safe_filename(voltage)}_*_heatmap.png"
+    paths = sorted(
+        (path for path in output_root.rglob(pattern) if path.is_file()),
+        key=lambda path: path.relative_to(project_path).as_posix().casefold(),
+    )
+    outputs: list[dict[str, Any]] = []
+    for path in paths:
+        try:
+            stat = path.stat()
+            if stat.st_size <= 0:
+                return None
+            with path.open("rb") as handle:
+                if handle.read(8) != b"\x89PNG\r\n\x1a\n":
+                    return None
+            relative = path.relative_to(project_path).as_posix()
+        except (OSError, ValueError):
+            return None
+        outputs.append(
+            {
+                "path": relative,
+                "size": int(stat.st_size),
+                "mtime_ns": int(stat.st_mtime_ns),
+            }
+        )
+    return outputs
+
+
+def _heatmap_render_cache_signature(
+    scope_folder: str,
+    voltage: str,
+    payload: Mapping[str, Any],
+    sustained_settings: sustained_sdpf.SustainedSDPFSettings,
+    heatmap_sets: Sequence[HeatmapSet],
+    metadata: HeatmapMetadata,
+) -> str:
+    voltage_key = sustained_sdpf.normalized_voltage_key(voltage)
+    source_manifest = payload.get("source_manifest")
+    fingerprint = (
+        source_manifest.get("fingerprint")
+        if isinstance(source_manifest, Mapping)
+        else None
+    )
+    observations = payload.get("observations")
+    results = payload.get("results")
+    return sustained_sdpf.make_signature(
+        {
+            "cache_version": HEATMAP_RENDER_CACHE_VERSION,
+            "result_version": payload.get("version"),
+            "source_fingerprint": fingerprint,
+            "scope": scope_folder,
+            "voltage": voltage_key,
+            "sustained_settings": sustained_settings.to_mapping(),
+            "heatmap_sets": [item.to_mapping() for item in heatmap_sets],
+            "observations": (
+                observations.get(voltage_key)
+                if isinstance(observations, Mapping)
+                else None
+            ),
+            "governing_result": (
+                results.get(voltage_key)
+                if isinstance(results, Mapping)
+                else None
+            ),
+            "metadata": {
+                "case_names": metadata.case_names,
+                "token_values": metadata.token_values,
+                "token_labels": metadata.token_labels,
+                "fault_types": metadata.fault_types,
+                "token_raw_values": metadata.token_raw_values,
+                "token_keys_by_position": metadata.token_keys_by_position,
+            },
+        }
+    )
+
+
+def _cached_heatmap_outputs(
+    project_root: str | Path,
+    scope_folder: str,
+    voltage: str,
+    signature: str,
+) -> list[dict[str, Any]] | None:
+    cache = storage.load_project_analysis_cache(project_root)
+    heatmap_records = cache.get("heatmap_renders")
+    scope_records = (
+        heatmap_records.get(scope_folder)
+        if isinstance(heatmap_records, Mapping)
+        else None
+    )
+    record = (
+        scope_records.get(sustained_sdpf.normalized_voltage_key(voltage))
+        if isinstance(scope_records, Mapping)
+        else None
+    )
+    if (
+        not isinstance(record, Mapping)
+        or record.get("version") != HEATMAP_RENDER_CACHE_VERSION
+        or record.get("signature") != signature
+        or not isinstance(record.get("outputs"), list)
+    ):
+        return None
+    outputs = _heatmap_output_manifest(project_root, scope_folder, voltage)
+    if outputs is None or record["outputs"] != outputs:
+        return None
+    return outputs
+
+
+def _save_heatmap_render_cache(
+    project_root: str | Path,
+    scope_folder: str,
+    voltage: str,
+    signature: str,
+) -> None:
+    outputs = _heatmap_output_manifest(project_root, scope_folder, voltage)
+    if outputs is None:
+        return
+    cache = storage.load_project_analysis_cache(project_root)
+    heatmap_records = cache.get("heatmap_renders")
+    if not isinstance(heatmap_records, dict):
+        heatmap_records = {}
+        cache["heatmap_renders"] = heatmap_records
+    scope_records = heatmap_records.get(scope_folder)
+    if not isinstance(scope_records, dict):
+        scope_records = {}
+        heatmap_records[scope_folder] = scope_records
+    scope_records[sustained_sdpf.normalized_voltage_key(voltage)] = {
+        "version": HEATMAP_RENDER_CACHE_VERSION,
+        "signature": signature,
+        "outputs": outputs,
+    }
+    try:
+        storage.save_project_analysis_cache(project_root, cache)
+    except (OSError, TypeError, ValueError):
+        return
+
+
+def _remove_heatmap_render_cache(
+    project_root: str | Path,
+    scope_folder: str,
+    voltage: str | None = None,
+) -> None:
+    cache = storage.load_project_analysis_cache(project_root)
+    heatmap_records = cache.get("heatmap_renders")
+    if not isinstance(heatmap_records, dict):
+        return
+    if voltage is None:
+        changed = heatmap_records.pop(scope_folder, None) is not None
+    else:
+        scope_records = heatmap_records.get(scope_folder)
+        if not isinstance(scope_records, dict):
+            return
+        changed = (
+            scope_records.pop(sustained_sdpf.normalized_voltage_key(voltage), None)
+            is not None
+        )
+        if not scope_records:
+            heatmap_records.pop(scope_folder, None)
+    if not heatmap_records:
+        cache.pop("heatmap_renders", None)
+    if changed:
+        try:
+            storage.save_project_analysis_cache(project_root, cache)
+        except (OSError, TypeError, ValueError):
+            return
+
+
+def _prune_heatmap_render_cache(
+    project_root: str | Path,
+    scope_folder: str,
+    active_voltages: Iterable[str],
+) -> None:
+    cache = storage.load_project_analysis_cache(project_root)
+    heatmap_records = cache.get("heatmap_renders")
+    scope_records = (
+        heatmap_records.get(scope_folder)
+        if isinstance(heatmap_records, dict)
+        else None
+    )
+    if not isinstance(scope_records, dict):
+        return
+    active = {
+        sustained_sdpf.normalized_voltage_key(voltage)
+        for voltage in active_voltages
+    }
+    removed = [key for key in scope_records if key not in active]
+    for key in removed:
+        scope_records.pop(key, None)
+    if not removed:
+        return
+    if not scope_records:
+        heatmap_records.pop(scope_folder, None)
+    if not heatmap_records:
+        cache.pop("heatmap_renders", None)
+    try:
+        storage.save_project_analysis_cache(project_root, cache)
+    except (OSError, TypeError, ValueError):
+        return
+
+
 def _clear_heatmap_images(output_dir: Path, voltage: str) -> None:
     if not output_dir.is_dir():
         return
@@ -1126,9 +1307,11 @@ def clear_obsolete_heatmap_voltages(
 ) -> None:
     """Remove generated images for voltage levels absent from current results."""
     root = heatmap_output_dir(project_root, scope_folder)
+    active_values = [str(voltage) for voltage in active_voltages]
     if not root.is_dir():
+        _prune_heatmap_render_cache(project_root, scope_folder, active_values)
         return
-    active = {_safe_filename(voltage) for voltage in active_voltages}
+    active = {_safe_filename(voltage) for voltage in active_values}
     directories = [root, *[child for child in root.iterdir() if child.is_dir()]]
     for directory in directories:
         for image in directory.glob("MM_*_heatmap.png"):
@@ -1141,6 +1324,7 @@ def clear_obsolete_heatmap_voltages(
                 directory.rmdir()
         except OSError:
             pass
+    _prune_heatmap_render_cache(project_root, scope_folder, active_values)
 
 
 @dataclass(frozen=True, slots=True)
@@ -2359,9 +2543,11 @@ def clear_heatmaps(project_root: str | Path, scope_folder: str, voltage: str | N
                     child.rmdir()
                 except OSError:
                     pass
+        _remove_heatmap_render_cache(project_root, scope_folder, voltage)
         return
     if path.is_dir():
         shutil.rmtree(path, ignore_errors=True)
+    _remove_heatmap_render_cache(project_root, scope_folder)
 
 
 def heatmap_paths_for_sets(
@@ -2703,6 +2889,7 @@ def generate_heatmap_sets(
     check_cancel=None,
     payload: Mapping[str, Any] | None = None,
     shared_manifest_current: bool | None = None,
+    force: bool = False,
 ) -> list[tuple[str, list[Path]]]:
     """Render every enabled named set into its own ordered output folder."""
     saved_payload = (
@@ -2738,6 +2925,14 @@ def generate_heatmap_sets(
         clear_heatmaps(project_root, scope_folder, voltage)
         return []
     metadata = prepared.metadata
+    signature = _heatmap_render_cache_signature(
+        scope_folder,
+        voltage,
+        saved_payload,
+        sustained_settings,
+        heatmap_sets,
+        metadata,
+    )
     active_sets = tuple(
         (index, heatmap_set)
         for index, heatmap_set in enumerate(heatmap_sets)
@@ -2757,6 +2952,39 @@ def generate_heatmap_sets(
         for child in root.iterdir()
         if child.is_file() and child.name.endswith("_heatmap.png")
     ]
+
+    if not force:
+        cached_outputs = _cached_heatmap_outputs(
+            project_root,
+            scope_folder,
+            voltage,
+            signature,
+        )
+        if cached_outputs is not None:
+            outputs_by_folder: dict[str, list[Path]] = {}
+            project_path = Path(project_root).resolve()
+            for entry in cached_outputs:
+                relative_path = Path(str(entry["path"]))
+                outputs_by_folder.setdefault(relative_path.parent.name, []).append(
+                    project_path / relative_path
+                )
+            groups = [
+                (heatmap_set.name, outputs_by_folder[folder_name])
+                for index, heatmap_set in active_sets
+                if (folder_name := heatmap_set_folder_name(index, heatmap_set.name))
+                in outputs_by_folder
+            ]
+            for child in obsolete_children:
+                shutil.rmtree(child, ignore_errors=True)
+            for image in legacy_flat_images:
+                image.unlink(missing_ok=True)
+            if log is not None:
+                count = sum(len(paths) for _name, paths in groups)
+                log(
+                    f"Reusing unchanged Sustained SDPF heatmaps: "
+                    f"{scope_folder} | {voltage} kV | files={count}"
+                )
+            return groups
 
     groups: list[tuple[str, list[Path]]] = []
     for index, heatmap_set in active_sets:
@@ -2790,6 +3018,12 @@ def generate_heatmap_sets(
         shutil.rmtree(child, ignore_errors=True)
     for image in legacy_flat_images:
         image.unlink(missing_ok=True)
+    _save_heatmap_render_cache(
+        project_root,
+        scope_folder,
+        voltage,
+        signature,
+    )
     return groups
 
 

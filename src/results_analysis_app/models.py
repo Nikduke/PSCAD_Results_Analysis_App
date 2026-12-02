@@ -66,7 +66,7 @@ DEFAULT_RESONANCE_MIN_POSITIVE_FRACTION = 0.60
 DEFAULT_RESONANCE_MIN_GROWTH_RATIO = 1.05
 DEFAULT_RESONANCE_MIN_LEVEL_OVER_VLIM = 0.50
 DEFAULT_RESONANCE_MIN_GROWTH_DELTA_FACTOR = 0.01
-DEFAULT_SUSTAINED_SDPF_DURATION_MS = 30.0
+DEFAULT_SUSTAINED_SDPF_DURATION_MS = 20.0
 
 
 def _json_list(value: Any, default: tuple[Any, ...] = ()) -> list[Any]:
@@ -341,6 +341,16 @@ def normalize_project_positive_floats(value: Any) -> dict[str, float]:
     return output
 
 
+def normalize_project_bools(value: Any) -> dict[str, bool]:
+    if not isinstance(value, dict):
+        return {}
+    return {
+        str(project): enabled
+        for project, enabled in value.items()
+        if str(project).strip() and isinstance(enabled, bool)
+    }
+
+
 def scope_folder_name(mode: str, tokens: list[str]) -> str:
     if mode == "full":
         return "Full"
@@ -442,6 +452,10 @@ class AppSession:
     envelope_time_end: float = DEFAULT_ENVELOPE_TIME_END
     envelope_time_end_auto: bool = DEFAULT_ENVELOPE_TIME_END_AUTO
     envelope_fallback_frequency: float = DEFAULT_ENVELOPE_FALLBACK_FREQUENCY
+    envelope_project_frequency_auto_by_project: dict[str, bool] = field(default_factory=dict)
+    envelope_project_frequency_overrides_by_project: dict[str, float] = field(default_factory=dict)
+    envelope_dashboard_csv_enabled_by_project: dict[str, bool] = field(default_factory=dict)
+    pni_case_mode_enabled_by_project: dict[str, bool] = field(default_factory=dict)
     excel_waveform_exports_enabled: bool = DEFAULT_EXCEL_WAVEFORM_EXPORTS
     envelope_chart_x_max_overrides_by_project: dict[str, float] = field(default_factory=dict)
     envelope_chart_x_major_overrides_by_project: dict[str, float] = field(default_factory=dict)
@@ -525,6 +539,10 @@ class AppSession:
         for mapping in (
             self.envelope_chart_x_max_overrides_by_project,
             self.envelope_chart_x_major_overrides_by_project,
+            self.envelope_project_frequency_auto_by_project,
+            self.envelope_project_frequency_overrides_by_project,
+            self.envelope_dashboard_csv_enabled_by_project,
+            self.pni_case_mode_enabled_by_project,
             self.voltage_um_overrides_by_project,
             self.manual_exclusions_by_project,
             self.disabled_nonconv_by_project,
@@ -567,6 +585,16 @@ class AppSession:
             "envelope_time_end": self.envelope_time_end,
             "envelope_time_end_auto": self.envelope_time_end_auto,
             "envelope_fallback_frequency": self.envelope_fallback_frequency,
+            "envelope_project_frequency_auto_by_project": (
+                self.envelope_project_frequency_auto_by_project
+            ),
+            "envelope_project_frequency_overrides_by_project": (
+                self.envelope_project_frequency_overrides_by_project
+            ),
+            "envelope_dashboard_csv_enabled_by_project": (
+                self.envelope_dashboard_csv_enabled_by_project
+            ),
+            "pni_case_mode_enabled_by_project": self.pni_case_mode_enabled_by_project,
             "excel_waveform_exports_enabled": self.excel_waveform_exports_enabled,
             "envelope_chart_x_max_overrides_by_project": self.envelope_chart_x_max_overrides_by_project,
             "envelope_chart_x_major_overrides_by_project": self.envelope_chart_x_major_overrides_by_project,
@@ -743,6 +771,18 @@ class AppSession:
             envelope_fallback_frequency=normalize_positive_float(
                 data.get("envelope_fallback_frequency", DEFAULT_ENVELOPE_FALLBACK_FREQUENCY),
                 DEFAULT_ENVELOPE_FALLBACK_FREQUENCY,
+            ),
+            envelope_project_frequency_auto_by_project=normalize_project_bools(
+                data.get("envelope_project_frequency_auto_by_project", {})
+            ),
+            envelope_project_frequency_overrides_by_project=normalize_project_positive_floats(
+                data.get("envelope_project_frequency_overrides_by_project", {})
+            ),
+            envelope_dashboard_csv_enabled_by_project=normalize_project_bools(
+                data.get("envelope_dashboard_csv_enabled_by_project", {})
+            ),
+            pni_case_mode_enabled_by_project=normalize_project_bools(
+                data.get("pni_case_mode_enabled_by_project", {})
             ),
             excel_waveform_exports_enabled=bool(
                 data.get("excel_waveform_exports_enabled", DEFAULT_EXCEL_WAVEFORM_EXPORTS)

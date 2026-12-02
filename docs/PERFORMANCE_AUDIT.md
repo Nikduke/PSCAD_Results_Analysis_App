@@ -323,15 +323,15 @@ implement the update.
 
 The 150-run example was profiled with all three voltage levels, all three resonance
 checks, and Sustained SDPF enabled at 30 ms. Candidate measurements ran against a
-disposable overlay; no application implementation was changed. Function profiling was
-used to find hotspots, followed by repeated unprofiled A/B timings so profiler overhead
-did not become the reported speed-up.
+disposable overlay before the production changes below. Function profiling located
+hotspots, followed by repeated unprofiled A/B timings so profiler overhead did not
+become the reported speed-up.
 
 | Candidate | Measured result | Correctness and cost | Decision |
 | --- | ---: | --- | --- |
-| Reuse the immutable body `Font(name="Arial")` in Sustained summary worksheets | Summary-writer median: 2.2 s → 1.2 s (**45.5% faster**). Entire forced-warm envelope build: 12.459 s → 11.322 s (**9.1% faster**). | Workbook values and styles matched exactly. No persistent cache, disk, or calculation-precision change. openpyxl documents that assigned cell styles are shared and immutable, so reusing this font is supported by its model ([styles documentation](https://openpyxl.readthedocs.io/en/3.1/styles.html)). | Best candidate for a later small update. |
-| Memoize repeated path normalization while compacting Sustained signatures | 1.359 s → 0.775 s (**43.0% faster**) for 38,970 entries (12,990 repeated source paths across three voltages). | Exact compact-signature equality. About 0.584 s saved per 150-run build; uses short-lived path metadata in memory, with no persistent disk cost. | Valid but secondary; implement only if the small linear-scale gain is worth the extra code. |
-| Use `os.scandir` metadata while validating the Sustained source manifest | 0.542 s → 0.161 s (**70.3% faster**) for 12,990 source files. | Exact file inventory, size/mtime entries, and fingerprint; current-file metadata is still checked, so this does not weaken freshness validation. No disk cost. Python documents that `DirEntry` exposes directory metadata and caches stat results ([`os.scandir`](https://docs.python.org/3.11/library/os.html#os.scandir)). | Valid, low-risk, but small absolute saving. |
+| Reuse immutable `Font` objects in Sustained summary worksheets | Summary-writer median: 2.2 s → 1.2 s (**45.5% faster**). Entire forced-warm envelope build: 12.459 s → 11.322 s (**9.1% faster**). | Implemented. A regression test verifies only three `Font` objects are constructed for a 100-row sheet and the title/header/context/body Arial and bold roles remain correct. No persistent cache, disk, or calculation-precision change. openpyxl documents that assigned cell styles are shared and immutable ([styles documentation](https://openpyxl.readthedocs.io/en/3.1/styles.html)). | Keep. Small and isolated; measured improvement came from the same reuse strategy. |
+| Memoize repeated path normalization while compacting Sustained signatures | 1.359 s → 0.775 s (**43.0% faster**) for 38,970 entries (12,990 repeated source paths across three voltages). | Implemented as a per-call memo keyed by `Path`; no persistent state. A regression test verifies one normalization per unique file/directory across voltages and the unchanged compact-manifest fingerprint. | Keep. No disk increase; the memo is released when compaction returns. |
+| Use `os.scandir` metadata while validating the Sustained source manifest | 0.542 s → 0.161 s (**70.3% faster**) for 12,990 source files. | Implemented. Regression coverage compares the exact relative-path/size/mtime inventory, verifies scanned paths do not fall back to `Path.stat()`, and confirms changed source files invalidate the manifest. No disk cost; freshness checking remains enabled. Python documents `DirEntry` metadata behavior ([`os.scandir`](https://docs.python.org/3.11/library/os.html#os.scandir)). | Keep. Measured absolute gain is modest, but behavior is covered and the change adds no persistent state. |
 | Replace pandas rolling p95 with a NumPy sliding-window quantile | Current median 0.594 s versus 21.254 s (**35.8× slower**) across 4,160 records. | 1,026/4,160 arrays differed bitwise (maximum absolute delta `5.68e-14`). No full build was run for a slower, non-identical candidate. | Reject; keep pandas implementation. |
 | Lower run-data cache DEFLATE level to 1 | Cache-write median 1.955 s → 1.805 s (**7.7% faster**) for 450 rows. | SQLite cache increased 4.21% (16,236,544 → 16,920,576 bytes); exact payload round-trip. Linear scaling suggests only about 6 s saved at 17,550 rows, with about 4.2% more cache disk use. | Reject for the compact-cache requirement. Keep float64; this is not a reason to trade away the precision already required for exact selections. |
 | Add a separate Sustained/resonance result cache | Latest 150-run forced-repeat median: 17.705 s → 15.898 s (**10.2% faster**); prior run measured 15.9%, showing timing variability. | The test-only compressed payload was about 163 KB; cache fill was about 14.3 s. It does not help a cold first build, and selection-change/small-case tests were flat or slower. | Do not add persistent cache complexity for the current workflow. |
@@ -343,8 +343,8 @@ positive microbenchmarks above scale linearly with source/run count, their illus
 savings are about 39 s for summary writing, 23 s for signature compaction, and 15 s for
 manifest validation: roughly **77 s (4.1%)** of the historical 1,879 s application
 runtime. This is a testable hypothesis, not a forecast: row density, storage behavior,
-and per-case overhead may differ on the larger project. These candidates add no
-persistent cache data; transient memory for the path memo was not measured.
+and per-case overhead may differ on the larger project. These changes add no persistent
+cache data; the path memo is short-lived and its transient memory was not measured.
 
 The old **407 s pre-save interval is not explained by cache writes alone**: the sample's
 450-row cold cache write took about 4.6 s, or about 179 s under simple 39:1 scaling.
@@ -364,3 +364,48 @@ Python's documentation distinguishes profiling from timing; this audit used the
 profiler to locate call costs and repeated wall-clock comparisons for candidate timing
 ([profilers](https://docs.python.org/3.10/library/profile.html),
 [`timeit`](https://docs.python.org/3.10/library/timeit.html)).
+
+## Verification after implementation (2026-09-27)
+
+- Focused regressions for font reuse, signature-path memoization, source inventory
+  parity, and freshness invalidation: **3 passed**.
+- Full suite: **322 passed, 10 skipped** (`.venv\Scripts\python.exe -m pytest -q --basetemp .tmp\pytest-three-candidates-full-20260927`).
+- Application startup smoke check: `.venv\Scripts\python.exe -m results_analysis_app --smoke` → passed.
+- `git diff --check` → passed. No full 117-case × 50-run timing was available;
+  the approximately 77 s / 4.1% figure above remains an unverified linear estimate.
+
+## Warm heatmap/report reuse (2026-11-07)
+
+The earlier warm analysis re-rendered each Sustained SDPF heatmap on every run.
+That changed the PNG modification times and invalidated the report signatures, so
+all three DOCX reports were written again. On the 150-run example, the measured
+warm stages were 0.765 s for heatmaps and 5.869 s for reports.
+
+The implemented optimization stores a compact per-scope/voltage render signature
+and PNG output manifest in the existing project `.state/analysis_cache.json`.
+Reuse requires the current validated Sustained result/source fingerprint,
+observations, governing result, settings, grouping metadata, and output path/size/
+modification-time manifest to match. Missing or changed images trigger a render.
+The explicit **Rebuild heatmaps** action passes `force=True`; normal `Run analysis`
+may reuse images. The change adds metadata only and does not cache image bytes or
+waveform arrays.
+
+Validation used a disposable overlay of `Original_examples/03_Test_project_case`
+(3 cases, 150 runs, 12,837 `.out` files; 66/161/230 kV). The first post-change run
+rendered the three heatmaps in 0.400 s and wrote the three reports in 5.779 s.
+On the next three unchanged full-analysis runs, heatmap generation had a median
+of **0.011 s**, report generation a median of **0.031 s**, and all three reports
+were skipped as unchanged on every run. End-to-end pipeline time fell from
+9.878 s on that first post-change run to a **3.633 s** median on the three warm
+repeats (about 63% lower); the difference is the expected one-time heatmap and
+report rebuild after introducing the new cache record. The compact project
+analysis cache was **8,562 bytes**. This does not accelerate a cold first render;
+it removes repeated rendering and report invalidation on unchanged warm runs.
+
+Regression coverage verifies unchanged reuse, invalidation after result/settings/
+output changes, and forced rendering from the rebuild action. The focused heatmap,
+plotting, and reporting suites passed: **108 passed**. The lazy plotter-session
+benchmark helper was also corrected to accept the production `pni_case_mode`
+argument. Its two-run candidate measurement was 1.600 s current versus 1.564 s
+simulated lazy-session median (**2.2%, or 0.036 s**); this remains measurement-only
+and does not justify a production update.
