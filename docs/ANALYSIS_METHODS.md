@@ -193,6 +193,35 @@ If a project configuration is incomplete, voltage prefixes can still be discover
 | `8` | `AB` |
 | `11` | `ABC` |
 
+### 2.4 Run-envelope peak CSV contract
+
+When dashboard CSV creation is enabled and the envelope step is `0.002 s`,
+each scope can contain `Dashboards/Envelope/<scope>/RunEnvelopePeaks.csv.gz`.
+It is a gzip-compressed UTF-8 CSV with this exact column order:
+
+```text
+Case,Run,Fault_type,MM_ID,LG_SFO_kV_peak,LG_TOV_kV_peak,LL_SFO_kV_peak,LL_TOV_kV_peak
+```
+
+Each row represents one logical `(Case, Run, MM_ID)` in the selected scope.
+The four peak fields are in kV peak, rounded to `0.1 kV`. They come from the
+filtered per-run ranked envelopes before cross-run representative merging:
+`SFO` uses rank index `2` (`0.004 s`) and `TOV` uses rank index `10`
+(`0.020 s`) on the fixed `0.002 s` grid. The indices describe positions in the
+ranked envelope, not elapsed-time lookups. A metric that cannot be obtained
+(for example, an unavailable LG/LL measurement or a run shorter than the
+required rank) is blank. `Fault_type` is blank when no label is available. A
+row with no eligible LG or LL peak is omitted. Ordinary and PNI layouts use
+the same logical Case/Run schema; PNI subsystem contributions are consolidated
+under their logical case and run.
+
+The app applies the envelope build's run selection, exclusions, and high-
+voltage screening. A non-`0.002 s` step skips this companion with a scope
+warning while `LGp.csv` and `LLp.csv` are still written. An existing peak file
+is replaced or removed only when its current file fingerprint matches the
+app's ownership record; a changed or unmanaged same-name file is preserved and
+reported. Turning dashboard CSV creation off leaves existing files untouched.
+
 ## 3. Exclusions and high-voltage method
 
 ### 3.1 Manual and NonConv exclusions
