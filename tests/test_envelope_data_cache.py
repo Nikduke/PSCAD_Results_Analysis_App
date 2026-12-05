@@ -363,6 +363,8 @@ def test_settings_checkbox_persists_project_cache_choice(monkeypatch, tmp_path) 
 
 
 def test_envelope_build_uses_project_cache_and_can_bypass_it(tmp_path, monkeypatch) -> None:
+    from pathlib import Path
+
     from results_analysis_app import envelope_data_cache, storage, voltage_envelope
     from results_analysis_app.models import ScopeEntry
     from results_analysis_app.project_config import ProjectTiming, VoltageConfig
@@ -407,9 +409,15 @@ def test_envelope_build_uses_project_cache_and_can_bypass_it(tmp_path, monkeypat
         workbook = project / "Voltage_envelope" / scope.folder / "MM_66.xlsx"
         workbook.parent.mkdir(parents=True, exist_ok=True)
         workbook.write_bytes(b"workbook")
+        ranked_values = np.arange(11, dtype=float)
         frame = pd.DataFrame(
-            {"Max_A": [1.0], "MM_name": ["MM_66_A"], "Case": ["C1-1"]},
-            index=np.array([0.0]),
+            {
+                "Max_A": ranked_values + 1.0,
+                "Max_B": ranked_values + 2.0,
+                "MM_name": ["MM_66_A"] * len(ranked_values),
+                "Case": ["C1-1"] * len(ranked_values),
+            },
+            index=ranked_values * 0.002,
         )
         frame.index.name = "Time (s)"
         dashboard_fragments = []
@@ -451,6 +459,7 @@ def test_envelope_build_uses_project_cache_and_can_bypass_it(tmp_path, monkeypat
         current_calculation_version - 1,
     )
     voltage_envelope.build_voltage_envelopes(project, [ScopeEntry.full()], ["66"], **common)
+    assert not (project / "Dashboards" / "Envelope" / "Full").exists()
     assert observed_cache_arguments[0] == {}
     assert storage.project_envelope_data_cache_path(project).is_file()
 
@@ -475,14 +484,122 @@ def test_envelope_build_uses_project_cache_and_can_bypass_it(tmp_path, monkeypat
     assert len(observed_cache_arguments) == 2
     assert any("Skipping unchanged envelope build" in message for message in skip_messages)
 
+    dashboard_dir = project / "Dashboards" / "Envelope" / "Full"
+    peak_path = dashboard_dir / voltage_envelope.RUN_ENVELOPE_PEAK_FILENAME
+    voltage_envelope.build_voltage_envelopes(
+        project,
+        [ScopeEntry.full()],
+        ["66"],
+        create_dashboard_csvs=True,
+        **common,
+    )
+    assert inf_path in observed_cache_arguments[2]
+    assert peak_path.is_file()
+    peak_frame = pd.read_csv(peak_path)
+
+    peak_path.unlink()
+    voltage_envelope.build_voltage_envelopes(
+        project,
+        [ScopeEntry.full()],
+        ["66"],
+        create_dashboard_csvs=True,
+        **common,
+    )
+    assert inf_path in observed_cache_arguments[3]
+    assert peak_path.is_file()
+    pd.testing.assert_frame_equal(pd.read_csv(peak_path), peak_frame)
+
+    manual_peak_bytes = b"manual replacement companion"
+    peak_path.write_bytes(manual_peak_bytes)
+    voltage_envelope.build_voltage_envelopes(
+        project,
+        [ScopeEntry.full()],
+        ["66"],
+        create_dashboard_csvs=True,
+        **common,
+    )
+    assert inf_path in observed_cache_arguments[4]
+    assert peak_path.is_file()
+    assert peak_path.read_bytes() == manual_peak_bytes
+    assert storage.load_project_analysis_cache(project)["envelope"]["artifacts"][
+        "run_envelope_peaks_status_by_scope"
+    ] == {"Full": "preserved_unmanaged"}
+
+    # Disabling dashboard CSV creation keeps existing artifacts untouched and
+    # takes the validated presentation-refresh path without rebuilding runs.
+    build_calls = len(observed_cache_arguments)
+    saved_peak_bytes = peak_path.read_bytes()
+    original_file_manifest_entry = voltage_envelope._file_manifest_entry
+
+    def reject_peak_file_stat(root, path):
+        if Path(path).name == voltage_envelope.RUN_ENVELOPE_PEAK_FILENAME:
+            raise AssertionError("toggle-off path touched the peak companion")
+        return original_file_manifest_entry(root, path)
+
+    monkeypatch.setattr(
+        voltage_envelope, "_file_manifest_entry", reject_peak_file_stat
+    )
+    voltage_envelope.build_voltage_envelopes(
+        project,
+        [ScopeEntry.full()],
+        ["66"],
+        **common,
+    )
+    monkeypatch.setattr(
+        voltage_envelope, "_file_manifest_entry", original_file_manifest_entry
+    )
+    assert len(observed_cache_arguments) == build_calls
+    assert peak_path.read_bytes() == saved_peak_bytes
+
+    # Once the manually replaced file is removed, re-enabling regenerates the
+    # missing companion from valid per-run data.
+    peak_path.unlink()
+    voltage_envelope.build_voltage_envelopes(
+        project,
+        [ScopeEntry.full()],
+        ["66"],
+        create_dashboard_csvs=True,
+        **common,
+    )
+    assert inf_path in observed_cache_arguments[5]
+    assert peak_path.is_file()
+    pd.testing.assert_frame_equal(pd.read_csv(peak_path), peak_frame)
+
     include_scope = ScopeEntry(name="Only C1", mode="include", tokens=["C1"])
     voltage_envelope.build_voltage_envelopes(project, [include_scope], ["66"], **common)
-    assert inf_path in observed_cache_arguments[2]
+    assert inf_path in observed_cache_arguments[6]
+    # Restore this scope as the current manifest owner before the unsupported
+    # grid rebuild checks safe invalidation of the generated companion.
+    voltage_envelope.build_voltage_envelopes(
+        project,
+        [ScopeEntry.full()],
+        ["66"],
+        create_dashboard_csvs=True,
+        **common,
+    )
+    assert inf_path in observed_cache_arguments[7]
+
+    unsupported_messages: list[str] = []
+    voltage_envelope.build_voltage_envelopes(
+        project,
+        [ScopeEntry.full()],
+        ["66"],
+        create_dashboard_csvs=True,
+        envelope_time_step=0.003,
+        log=unsupported_messages.append,
+        **common,
+    )
+    assert not peak_path.exists()
+    assert len(
+        [message for message in unsupported_messages if "peaks not generated" in message]
+    ) == 1
+    assert (dashboard_dir / "LGp.csv").is_file()
+    assert (dashboard_dir / "LLp.csv").is_file()
 
     storage.set_project_incremental_run_data_enabled(project, False)
     exclude_scope = ScopeEntry(name="No C2", mode="exclude", tokens=["C2"])
     voltage_envelope.build_voltage_envelopes(project, [exclude_scope], ["66"], **common)
-    assert observed_cache_arguments[3] is None
+    assert observed_cache_arguments[9] is None
 
     voltage_envelope.build_voltage_envelopes(
         project,
@@ -492,8 +609,11 @@ def test_envelope_build_uses_project_cache_and_can_bypass_it(tmp_path, monkeypat
         **common,
     )
     dashboard_dir = project / "Dashboards" / "Envelope" / "Full"
-    assert pd.read_csv(dashboard_dir / "LGp.csv")["Case"].tolist() == ["C1"]
+    lg_dashboard = pd.read_csv(dashboard_dir / "LGp.csv")
+    assert len(lg_dashboard) == 11
+    assert set(lg_dashboard["Case"]) == {"C1"}
     assert pd.read_csv(dashboard_dir / "LLp.csv").empty
+    assert peak_path.is_file()
 
 
 def test_warm_envelope_build_is_faster_and_keeps_outputs_equivalent(tmp_path, monkeypatch) -> None:

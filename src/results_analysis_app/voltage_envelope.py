@@ -5,7 +5,10 @@ from collections.abc import Callable, Iterable, Mapping
 from concurrent.futures import Executor, ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from contextlib import ExitStack
 from dataclasses import dataclass, field, fields, is_dataclass, replace
+import csv
+import gzip
 import hashlib
+import io
 import json
 import re
 import shutil
@@ -102,6 +105,13 @@ ENVELOPE_MANIFEST_VERSION = 3
 # Bump with run-data precision changes so prior envelope outputs rebuild once.
 ENVELOPE_CALCULATION_VERSION = 2
 ENVELOPE_PRESENTATION_VERSION = 1
+# RunEnvelopePeaks follows the fixed ranked-grid contract from its exporter.
+RUN_ENVELOPE_PEAK_STEP_SECONDS = 0.002
+RUN_ENVELOPE_PEAK_SFO_INDEX = 2
+RUN_ENVELOPE_PEAK_TOV_INDEX = 10
+RUN_ENVELOPE_PEAK_FILENAME = "RunEnvelopePeaks.csv.gz"
+RUN_ENVELOPE_PEAK_FRAGMENT = "RunEnvelopePeaks"
+MANAGED_RUN_ENVELOPE_PEAKS_KEY = "managed_run_envelope_peak_outputs"
 
 ENVELOPE_HEADERS = [
     "Time (s)",
@@ -117,6 +127,16 @@ DASHBOARD_ENVELOPE_HEADERS = [
     "Max_A", "Max_B", "Max_C",
     "MM_name_A", "MM_name_B", "MM_name_C",
     "Max_all", "Case", "Run", "Fault_type", "MM_name_all",
+]
+DASHBOARD_PEAK_HEADERS = [
+    "Case",
+    "Run",
+    "Fault_type",
+    "MM_ID",
+    "LG_SFO_kV_peak",
+    "LG_TOV_kV_peak",
+    "LL_SFO_kV_peak",
+    "LL_TOV_kV_peak",
 ]
 NONCONV_COLUMNS = ["Case", "Run", "Fault_type", "Source", "Signal", "Reason", "Value", "File"]
 HIGH_VOLTAGE_COLUMNS = ["Case", "Run", "Fault_type", "MM_name", "Measurement", "Signal", "File", "Excluded_values", "Max_abs", "Limit"]
@@ -413,6 +433,8 @@ def _run_source_manifests(
 def _validated_envelope_manifest(
     project_root: Path,
     calculation_signature: str,
+    *,
+    validate_run_peak_output: bool = True,
 ) -> tuple[dict[str, Any], dict[str, Path]] | None:
     cache = storage.load_project_analysis_cache(project_root)
     payload = cache.get("envelope")
@@ -429,6 +451,11 @@ def _validated_envelope_manifest(
     for record in calculation_records:
         if not isinstance(record, dict) or not isinstance(record.get("path"), str):
             return None
+        if (
+            not validate_run_peak_output
+            and Path(record["path"]).name == RUN_ENVELOPE_PEAK_FILENAME
+        ):
+            continue
         path = project_root / Path(record["path"])
         if _file_manifest_entry(project_root, path) != record:
             return None
@@ -436,6 +463,11 @@ def _validated_envelope_manifest(
     for record in output_records:
         if not isinstance(record, dict) or not isinstance(record.get("path"), str):
             return None
+        if (
+            not validate_run_peak_output
+            and Path(record["path"]).name == RUN_ENVELOPE_PEAK_FILENAME
+        ):
+            continue
         if record["path"] in outputs_by_record:
             continue
         path = project_root / Path(record["path"])
@@ -447,19 +479,87 @@ def _validated_envelope_manifest(
 def _envelope_manifest_payload(
     project_root: Path,
     calculation_signature: str,
+    *,
+    validate_run_peak_output: bool = True,
 ) -> dict[str, Any] | None:
-    validated = _validated_envelope_manifest(project_root, calculation_signature)
+    validated = _validated_envelope_manifest(
+        project_root,
+        calculation_signature,
+        validate_run_peak_output=validate_run_peak_output,
+    )
     return validated[0] if validated is not None else None
 
 
 def _envelope_manifest_matches(
     project_root: Path,
     signature: str,
+    *,
+    validate_run_peak_output: bool = True,
 ) -> list[Path] | None:
-    validated = _validated_envelope_manifest(project_root, signature)
+    validated = _validated_envelope_manifest(
+        project_root,
+        signature,
+        validate_run_peak_output=validate_run_peak_output,
+    )
     if validated is None:
         return None
     payload, outputs_by_record = validated
+
+    if validate_run_peak_output:
+        artifacts = payload.get("artifacts")
+        dashboard_paths = (
+            artifacts.get("dashboard_csv_outputs")
+            if isinstance(artifacts, dict)
+            else None
+        )
+        if dashboard_paths:
+            if not isinstance(dashboard_paths, list):
+                return None
+            peak_status_by_scope = artifacts.get(
+                "run_envelope_peaks_status_by_scope"
+            )
+            if not isinstance(peak_status_by_scope, dict):
+                return None
+            dashboard_scopes = {
+                Path(path).parent.name
+                for path in dashboard_paths
+                if isinstance(path, str)
+                and Path(path).name in {
+                    "LGp.csv",
+                    "LLp.csv",
+                    RUN_ENVELOPE_PEAK_FILENAME,
+                }
+            }
+            peak_scopes = {
+                Path(path).parent.name
+                for path in dashboard_paths
+                if isinstance(path, str)
+                and Path(path).name == RUN_ENVELOPE_PEAK_FILENAME
+            }
+            if set(peak_status_by_scope) != dashboard_scopes:
+                return None
+            for scope_folder, peak_status in peak_status_by_scope.items():
+                if peak_status not in {
+                    "written",
+                    "no_eligible_peaks",
+                    "unsupported_grid",
+                    "preserved_unmanaged",
+                }:
+                    return None
+                if (peak_status == "written") != (scope_folder in peak_scopes):
+                    return None
+                if peak_status == "preserved_unmanaged":
+                    if scope_folder in peak_scopes:
+                        return None
+                    peak_path = (
+                        project_root
+                        / "Dashboards"
+                        / "Envelope"
+                        / str(scope_folder)
+                        / RUN_ENVELOPE_PEAK_FILENAME
+                    )
+                    if not peak_path.exists():
+                        return None
 
     return_records = payload.get("return_outputs", payload.get("outputs", []))
     if not isinstance(return_records, list):
@@ -526,6 +626,23 @@ def _write_envelope_manifest(
         if path.is_file()
     ]
     cache = storage.load_project_analysis_cache(project_root)
+    prior_envelope = cache.get("envelope")
+    managed_peak_outputs = (
+        dict(prior_envelope.get(MANAGED_RUN_ENVELOPE_PEAKS_KEY, {}))
+        if isinstance(prior_envelope, dict)
+        and isinstance(prior_envelope.get(MANAGED_RUN_ENVELOPE_PEAKS_KEY), dict)
+        else {}
+    )
+    if isinstance(artifacts, dict):
+        dashboard_paths = artifacts.get("dashboard_csv_outputs", [])
+        if isinstance(dashboard_paths, list):
+            for raw_path in dashboard_paths:
+                if not isinstance(raw_path, str) or Path(raw_path).name != RUN_ENVELOPE_PEAK_FILENAME:
+                    continue
+                path = Path(project_root) / Path(raw_path)
+                record = _file_manifest_entry(project_root, path)
+                if not record.get("missing"):
+                    managed_peak_outputs[raw_path] = record
     envelope_cache: dict[str, Any] = {
         "version": ENVELOPE_MANIFEST_VERSION,
         "signature": signature,
@@ -543,6 +660,7 @@ def _write_envelope_manifest(
             return_records,
             key=lambda item: str(item["path"]).casefold(),
         ),
+        MANAGED_RUN_ENVELOPE_PEAKS_KEY: managed_peak_outputs,
     }
     if presentation_signature is not None:
         envelope_cache["presentation_signature"] = presentation_signature
@@ -556,6 +674,7 @@ def _refresh_cached_presentation(
     project_root: Path,
     payload: dict[str, Any] | None,
     voltage_keys: list[str],
+    scopes: list[ScopeEntry],
     chart_axis_limits: dict[str, float | None],
     chart_axis_limits_by_voltage: dict[str, dict[str, float | None]] | None,
     event_times: dict[str, float] | None,
@@ -565,6 +684,7 @@ def _refresh_cached_presentation(
     chart_size: dict[str, float],
     build_charts: bool,
     dashboard_csvs_enabled: bool,
+    dashboard_peak_grid_supported: bool,
     log: LogFn | None,
     check_cancel: CancelFn | None,
     calculation_signature: str,
@@ -576,6 +696,9 @@ def _refresh_cached_presentation(
     artifacts = payload.get("artifacts")
     if not isinstance(artifacts, dict):
         return None
+    stored_peak_status_by_scope = artifacts.get(
+        "run_envelope_peaks_status_by_scope"
+    )
 
     def artifact_paths(key: str) -> list[Path] | None:
         raw_paths = artifacts.get(key, [])
@@ -606,10 +729,56 @@ def _refresh_cached_presentation(
         sustained_summary_outputs,
     ):
         return None
-    if dashboard_csvs_enabled and (
-        dashboard_csv_outputs is None or not dashboard_csv_outputs
-    ):
+    if dashboard_csvs_enabled and dashboard_csv_outputs is None:
         return None
+    if dashboard_csvs_enabled and scopes and not dashboard_csv_outputs:
+        return None
+    if dashboard_csvs_enabled:
+        peak_status_by_scope = artifacts.get(
+            "run_envelope_peaks_status_by_scope"
+        )
+        if not isinstance(peak_status_by_scope, dict):
+            return None
+        expected_dashboard_paths: set[Path] = set()
+        for scope in scopes:
+            peak_status = peak_status_by_scope.get(scope.folder)
+            if dashboard_peak_grid_supported:
+                if peak_status not in {
+                    "written",
+                    "no_eligible_peaks",
+                    "preserved_unmanaged",
+                }:
+                    return None
+            elif peak_status not in {"unsupported_grid", "preserved_unmanaged"}:
+                return None
+            scope_dir = project_root / "Dashboards" / "Envelope" / scope.folder
+            expected_dashboard_paths.update(
+                {scope_dir / "LGp.csv", scope_dir / "LLp.csv"}
+            )
+            if peak_status == "written":
+                expected_dashboard_paths.add(
+                    scope_dir / RUN_ENVELOPE_PEAK_FILENAME
+                )
+            elif peak_status == "preserved_unmanaged" and not (
+                scope_dir / RUN_ENVELOPE_PEAK_FILENAME
+            ).exists():
+                return None
+        if set(dashboard_csv_outputs or []) != expected_dashboard_paths:
+            return None
+        raw_calculation_records = payload.get(
+            "calculation_outputs", payload.get("outputs", [])
+        )
+        if not isinstance(raw_calculation_records, list):
+            return None
+        calculation_records = {
+            str(record.get("path")): record
+            for record in raw_calculation_records
+            if isinstance(record, dict) and isinstance(record.get("path"), str)
+        }
+        for path in expected_dashboard_paths:
+            record = calculation_records.get(_relative_project_path(project_root, path))
+            if record is None or record != _file_manifest_entry(project_root, path):
+                return None
     if not isinstance(raw_chart_inputs, list):
         return None
     chart_inputs: list[tuple[str, Path, Path]] = []
@@ -708,6 +877,10 @@ def _refresh_cached_presentation(
             for voltage, envelope_path, combined_path in chart_inputs
         ],
     }
+    if dashboard_csvs_enabled:
+        artifacts["run_envelope_peaks_status_by_scope"] = (
+            stored_peak_status_by_scope
+        )
     _write_envelope_manifest(
         project_root,
         calculation_signature,
@@ -1062,6 +1235,22 @@ def build_voltage_envelopes(
     }
     if create_dashboard_csvs:
         presentation_settings["dashboard_csvs_enabled"] = True
+        presentation_settings["dashboard_csv_contract_version"] = 3
+
+    dashboard_peak_grid_supported = bool(
+        create_dashboard_csvs and _dashboard_peak_grid_supported(time_step)
+    )
+    dashboard_peak_status_by_scope: dict[str, str] = {}
+    if create_dashboard_csvs and not dashboard_peak_grid_supported:
+        for scope in selected_scopes:
+            _log(
+                log,
+                f"Envelope dashboard peaks not generated for scope '{scope.folder}': "
+                f"ranked step {time_step:.6g} s is unsupported; "
+                f"{RUN_ENVELOPE_PEAK_FILENAME} requires a "
+                f"{RUN_ENVELOPE_PEAK_STEP_SECONDS:.3f} s grid. "
+                "LGp.csv and LLp.csv will still be written.",
+            )
 
     manifest_payload = {
         "version": ENVELOPE_MANIFEST_VERSION,
@@ -1106,10 +1295,19 @@ def build_voltage_envelopes(
             "settings": presentation_settings,
         }
     )
-    cached_manifest = _envelope_manifest_payload(project_root, calculation_signature)
+    validate_run_peak_output = bool(create_dashboard_csvs)
+    cached_manifest = _envelope_manifest_payload(
+        project_root,
+        calculation_signature,
+        validate_run_peak_output=validate_run_peak_output,
+    )
     if cached_manifest is not None:
         if cached_manifest.get("presentation_signature") == presentation_signature:
-            cached_outputs = _envelope_manifest_matches(project_root, calculation_signature)
+            cached_outputs = _envelope_manifest_matches(
+                project_root,
+                calculation_signature,
+                validate_run_peak_output=validate_run_peak_output,
+            )
             if cached_outputs is not None:
                 _log(log, f"Skipping unchanged envelope build: {project_root.name}")
                 if progress is not None:
@@ -1120,6 +1318,7 @@ def build_voltage_envelopes(
                 project_root,
                 cached_manifest,
                 voltage_keys,
+                selected_scopes,
                 chart_axis_limits,
                 envelope_chart_y_limits_by_voltage,
                 event_times,
@@ -1129,6 +1328,7 @@ def build_voltage_envelopes(
                 chart_size,
                 build_charts,
                 bool(create_dashboard_csvs),
+                dashboard_peak_grid_supported,
                 log,
                 check_cancel,
                 calculation_signature,
@@ -1308,6 +1508,9 @@ def build_voltage_envelopes(
                 dashboard_csv_fragments,
                 log,
                 check_cancel,
+                include_run_envelope_peaks=dashboard_peak_grid_supported,
+                invalidate_missing_run_envelope_peaks=not dashboard_peak_grid_supported,
+                peak_status_by_scope=dashboard_peak_status_by_scope,
             )
 
     if progress is not None:
@@ -1501,6 +1704,10 @@ def build_voltage_envelopes(
             for voltage, envelope_path, combined_path in chart_inputs
         ],
     }
+    if create_dashboard_csvs:
+        artifacts["run_envelope_peaks_status_by_scope"] = (
+            dashboard_peak_status_by_scope
+        )
     _write_envelope_manifest(
         project_root,
         calculation_signature,
@@ -1861,6 +2068,67 @@ def _dashboard_case_name(run_key: object) -> str:
     return case if separator and run.isdigit() else value
 
 
+def _dashboard_case_run(run_key: object) -> tuple[str, int] | None:
+    value = str(run_key).strip()
+    case, separator, run = value.rpartition("-")
+    if not separator or not case.strip() or not run.isdigit():
+        return None
+    return case.strip(), int(run)
+
+
+def _dashboard_peak_grid_supported(time_step: float) -> bool:
+    return math.isclose(
+        float(time_step),
+        RUN_ENVELOPE_PEAK_STEP_SECONDS,
+        rel_tol=0.0,
+        abs_tol=1e-12,
+    )
+
+
+def _dashboard_rank_peak_values(
+    source_dfs: list[pd.DataFrame],
+) -> tuple[float | None, float | None]:
+    """Return ranked Max_all values without materialising a per-run envelope."""
+    ranks = (RUN_ENVELOPE_PEAK_SFO_INDEX, RUN_ENVELOPE_PEAK_TOV_INDEX)
+    phase_values = np.full((3, len(ranks)), -np.inf, dtype=float)
+    for source_df in source_dfs:
+        for phase_index, phase in enumerate(("A", "B", "C")):
+            column = f"Max_{phase}"
+            if column not in source_df.columns:
+                continue
+            values = source_df[column].to_numpy(dtype=float)
+            if not len(values):
+                continue
+            ranked = np.where(np.isnan(values), -np.inf, values)
+            positions = {
+                rank: len(values) - rank - 1
+                for rank in ranks
+                if len(values) > rank
+            }
+            if not positions:
+                continue
+            partitioned = np.partition(ranked, tuple(sorted(set(positions.values()))))
+            for rank_index, rank in enumerate(ranks):
+                position = positions.get(rank)
+                if position is not None:
+                    phase_values[phase_index, rank_index] = max(
+                        phase_values[phase_index, rank_index],
+                        float(partitioned[position]),
+                    )
+
+    # _reduce_merge replaces a rank made only from NaNs with NaN and rounds
+    # each phase before _organize_phase_columns calculates Max_all.
+    phase_values = np.round(phase_values, 1)
+    phase_values[phase_values == -np.inf] = np.nan
+    result: list[float | None] = []
+    for rank_index in range(len(ranks)):
+        available = phase_values[:, rank_index]
+        available = available[~np.isnan(available)]
+        value = float(available.max()) if len(available) else math.nan
+        result.append(value if math.isfinite(value) else None)
+    return result[0], result[1]
+
+
 def _dashboard_envelope(
     source_dfs: list[pd.DataFrame],
     df_stat: pd.DataFrame,
@@ -1901,6 +2169,10 @@ def _write_dashboard_csv_fragments(
         "LGp": {},
         "LLp": {},
     }
+    peak_sources: dict[
+        tuple[str, int, str],
+        dict[str, list[pd.DataFrame]],
+    ] | None = {} if _dashboard_peak_grid_supported(time_step) else None
     for measurement, frame in entries:
         if measurement not in grouped or frame.empty:
             continue
@@ -1911,6 +2183,13 @@ def _write_dashboard_csv_fragments(
         if not case or not bus or bus.casefold() == "nan":
             continue
         grouped[measurement].setdefault((case, bus), []).append(frame)
+        if peak_sources is not None:
+            case_run = _dashboard_case_run(frame["Case"].iloc[0])
+            if case_run is not None:
+                case, run = case_run
+                peak_sources.setdefault((case, run, bus), {}).setdefault(
+                    measurement, []
+                ).append(frame)
 
     fragments: list[tuple[str, str, Path, int]] = []
     for measurement, case_bus_sources in grouped.items():
@@ -1934,6 +2213,61 @@ def _write_dashboard_csv_fragments(
                     stream, index=False
                 )
         fragments.append((scope_folder, measurement, fragment_path, wrote_rows))
+
+    if peak_sources is not None:
+        key = f"{scope_folder}\0{voltage_key}\0{RUN_ENVELOPE_PEAK_FRAGMENT}".encode(
+            "utf-8"
+        )
+        token = hashlib.blake2b(key, digest_size=12).hexdigest()
+        fragment_path = temp_dir / f"{token}.csv"
+        fault_types = _fault_types_by_case_run(df_stat)
+        peak_rows: list[dict[str, Any]] = []
+        for (case, run, mm_id), by_measurement in peak_sources.items():
+            _cancel(check_cancel)
+            row: dict[str, Any] = {
+                "Case": case,
+                "Run": run,
+                "Fault_type": fault_types.get((case.casefold(), run), ""),
+                "MM_ID": mm_id,
+                **{column: None for column in DASHBOARD_PEAK_HEADERS[4:]},
+            }
+            for measurement, source_dfs in by_measurement.items():
+                sfo_value, tov_value = _dashboard_rank_peak_values(source_dfs)
+                sfo_column, tov_column = (
+                    ("LG_SFO_kV_peak", "LG_TOV_kV_peak")
+                    if measurement == "LGp"
+                    else ("LL_SFO_kV_peak", "LL_TOV_kV_peak")
+                )
+                row[sfo_column] = sfo_value
+                row[tov_column] = tov_value
+            if any(row[column] is not None for column in DASHBOARD_PEAK_HEADERS[4:]):
+                peak_rows.append(row)
+
+        peak_rows.sort(
+            key=lambda row: (
+                sustained_sdpf_heatmap._natural_key(row["Case"]),
+                int(row["Run"]),
+                sustained_sdpf_heatmap._natural_key(row["MM_ID"]),
+            )
+        )
+        with fragment_path.open("w", encoding="utf-8", newline="") as stream:
+            writer = csv.DictWriter(
+                stream,
+                fieldnames=DASHBOARD_PEAK_HEADERS,
+                lineterminator="\n",
+            )
+            writer.writeheader()
+            for row in peak_rows:
+                _cancel(check_cancel)
+                writer.writerow(
+                    {
+                        column: "" if row[column] is None else row[column]
+                        for column in DASHBOARD_PEAK_HEADERS
+                    }
+                )
+        fragments.append(
+            (scope_folder, RUN_ENVELOPE_PEAK_FRAGMENT, fragment_path, len(peak_rows))
+        )
     return fragments
 
 
@@ -1952,32 +2286,226 @@ def _copy_dashboard_csv_fragment(
             destination.write(chunk)
 
 
+def _dashboard_peak_rows(
+    fragments: list[tuple[Path, int]],
+    check_cancel: CancelFn | None,
+) -> list[dict[str, Any]]:
+    merged: dict[tuple[str, int, str], dict[str, Any]] = {}
+    for fragment_path, _row_count in fragments:
+        with fragment_path.open("r", encoding="utf-8", newline="") as stream:
+            reader = csv.DictReader(stream)
+            if reader.fieldnames != DASHBOARD_PEAK_HEADERS:
+                raise ValueError(
+                    f"Invalid run-envelope peak fragment header: {fragment_path.name}"
+                )
+            for source_row in reader:
+                _cancel(check_cancel)
+                case = str(source_row.get("Case", "")).strip()
+                mm_id = str(source_row.get("MM_ID", "")).strip()
+                try:
+                    run = int(source_row.get("Run", ""))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"Invalid run number in run-envelope peak fragment: {fragment_path.name}"
+                    ) from exc
+                if not case or not mm_id:
+                    raise ValueError(
+                        f"Blank identity in run-envelope peak fragment: {fragment_path.name}"
+                    )
+                key = (case.casefold(), run, mm_id.casefold())
+                row = merged.setdefault(
+                    key,
+                    {
+                        "Case": case,
+                        "Run": run,
+                        "Fault_type": "",
+                        "MM_ID": mm_id,
+                        **{column: None for column in DASHBOARD_PEAK_HEADERS[4:]},
+                    },
+                )
+                fault_type = str(source_row.get("Fault_type", "")).strip()
+                if not row["Fault_type"] and fault_type:
+                    row["Fault_type"] = fault_type
+                for column in DASHBOARD_PEAK_HEADERS[4:]:
+                    raw_value = str(source_row.get(column, "")).strip()
+                    if not raw_value:
+                        continue
+                    try:
+                        value = float(raw_value)
+                    except ValueError as exc:
+                        raise ValueError(
+                            f"Invalid {column} value in run-envelope peak fragment: "
+                            f"{fragment_path.name}"
+                        ) from exc
+                    if not math.isfinite(value):
+                        raise ValueError(
+                            f"Non-finite {column} value in run-envelope peak fragment: "
+                            f"{fragment_path.name}"
+                        )
+                    old_value = row[column]
+                    if old_value is not None and old_value != value:
+                        raise ValueError(
+                            "Conflicting duplicate run-envelope peaks for "
+                            f"{case}, run {run}, {mm_id}, {column}."
+                        )
+                    row[column] = value
+    rows = [
+        row
+        for row in merged.values()
+        if any(row[column] is not None for column in DASHBOARD_PEAK_HEADERS[4:])
+    ]
+    rows.sort(
+        key=lambda row: (
+            sustained_sdpf_heatmap._natural_key(row["Case"]),
+            int(row["Run"]),
+            sustained_sdpf_heatmap._natural_key(row["MM_ID"]),
+        )
+    )
+    return rows
+
+
+def _remove_managed_run_peak_output(
+    project_root: Path,
+    scope_folder: str,
+    log: LogFn | None,
+) -> bool | None:
+    """Remove a stale peak file only when the prior manifest still owns it."""
+    relative_path = (
+        Path("Dashboards")
+        / "Envelope"
+        / scope_folder
+        / RUN_ENVELOPE_PEAK_FILENAME
+    )
+    relative_name = relative_path.as_posix()
+    output_path = project_root / relative_path
+    cache = storage.load_project_analysis_cache(project_root)
+    envelope = cache.get("envelope")
+    if not isinstance(envelope, dict) or envelope.get("version") != ENVELOPE_MANIFEST_VERSION:
+        return False
+    managed_outputs = envelope.get(MANAGED_RUN_ENVELOPE_PEAKS_KEY)
+    if not isinstance(managed_outputs, dict):
+        return False
+    record = managed_outputs.get(relative_name)
+    if not isinstance(record, dict):
+        return False
+    managed = _file_manifest_entry(project_root, output_path) == record
+    if managed:
+        try:
+            output_path.unlink()
+        except OSError as exc:
+            _log(
+                log,
+                f"Could not invalidate prior generated run-envelope peaks: "
+                f"{scope_folder} | {exc}",
+            )
+            return None
+    managed_outputs.pop(relative_name, None)
+    envelope[MANAGED_RUN_ENVELOPE_PEAKS_KEY] = managed_outputs
+    cache["envelope"] = envelope
+    try:
+        storage.save_project_analysis_cache(project_root, cache)
+    except OSError as exc:
+        _log(
+            log,
+            f"Could not update run-envelope peak ownership metadata: "
+            f"{scope_folder} | {exc}",
+        )
+    return managed
+
+
+def _managed_run_peak_output_record(
+    project_root: Path,
+    scope_folder: str,
+) -> dict[str, Any] | None:
+    relative_name = (
+        Path("Dashboards")
+        / "Envelope"
+        / scope_folder
+        / RUN_ENVELOPE_PEAK_FILENAME
+    ).as_posix()
+    envelope = storage.load_project_analysis_cache(project_root).get("envelope")
+    if not isinstance(envelope, dict) or envelope.get("version") != ENVELOPE_MANIFEST_VERSION:
+        return None
+    managed_outputs = envelope.get(MANAGED_RUN_ENVELOPE_PEAKS_KEY)
+    if not isinstance(managed_outputs, dict):
+        return None
+    record = managed_outputs.get(relative_name)
+    if not isinstance(record, dict) or record.get("path") != relative_name:
+        return None
+    return record
+
+
 def _write_dashboard_csv_outputs(
     project_root: Path,
     scopes: list[ScopeEntry],
     fragments: list[tuple[str, str, Path, int]],
     log: LogFn | None,
     check_cancel: CancelFn | None,
+    *,
+    include_run_envelope_peaks: bool = False,
+    invalidate_missing_run_envelope_peaks: bool = False,
+    peak_status_by_scope: dict[str, str] | None = None,
 ) -> list[Path]:
     fragments_by_scope_measurement: dict[tuple[str, str], list[tuple[Path, int]]] = {}
     for scope_folder, measurement, path, row_count in fragments:
         fragments_by_scope_measurement.setdefault(
             (scope_folder, measurement), []
         ).append((path, row_count))
-
     outputs: list[Path] = []
     for scope in scopes:
         output_dir = project_root / "Dashboards" / "Envelope" / scope.folder
         output_dir.mkdir(parents=True, exist_ok=True)
         staged: list[tuple[Path, Path, int]] = []
+        peak_rows_unavailable = False
+        peak_output_preserved = False
         try:
-            for measurement in ("LGp", "LLp"):
+            output_specs = [
+                ("LGp", "LGp.csv", DASHBOARD_ENVELOPE_HEADERS),
+                ("LLp", "LLp.csv", DASHBOARD_ENVELOPE_HEADERS),
+            ]
+            if include_run_envelope_peaks:
+                output_specs.append(
+                    (
+                        RUN_ENVELOPE_PEAK_FRAGMENT,
+                        RUN_ENVELOPE_PEAK_FILENAME,
+                        DASHBOARD_PEAK_HEADERS,
+                    )
+                )
+            for measurement, filename, headers in output_specs:
                 _cancel(check_cancel)
-                output_path = output_dir / f"{measurement}.csv"
+                output_path = output_dir / filename
                 source_fragments = fragments_by_scope_measurement.get(
                     (scope.folder, measurement), []
                 )
-                row_count = sum(rows for _path, rows in source_fragments)
+                peak_rows = (
+                    _dashboard_peak_rows(source_fragments, check_cancel)
+                    if measurement == RUN_ENVELOPE_PEAK_FRAGMENT
+                    else None
+                )
+                row_count = (
+                    len(peak_rows)
+                    if peak_rows is not None
+                    else sum(rows for _path, rows in source_fragments)
+                )
+                if measurement == RUN_ENVELOPE_PEAK_FRAGMENT and not row_count:
+                    peak_rows_unavailable = True
+                    continue
+                if measurement == RUN_ENVELOPE_PEAK_FRAGMENT and output_path.exists():
+                    ownership_record = _managed_run_peak_output_record(
+                        project_root, scope.folder
+                    )
+                    if ownership_record is None:
+                        peak_output_preserved = True
+                        continue
+                    if _file_manifest_entry(project_root, output_path) != ownership_record:
+                        peak_output_preserved = True
+                        _log(
+                            log,
+                            f"Preserving existing run-envelope peaks because its "
+                            f"fingerprint no longer matches the manifest: "
+                            f"{scope.folder} | {output_path.name}.",
+                        )
+                        continue
                 with tempfile.NamedTemporaryFile(
                     mode="w+b",
                     prefix=f".{measurement}.",
@@ -1987,12 +2515,42 @@ def _write_dashboard_csv_outputs(
                 ) as stream:
                     temp_path = Path(stream.name)
                     staged.append((temp_path, output_path, row_count))
-                    header = ",".join(DASHBOARD_ENVELOPE_HEADERS) + "\n"
-                    stream.write(header.encode("utf-8"))
-                    for fragment_path, _rows in source_fragments:
-                        _copy_dashboard_csv_fragment(
-                            fragment_path, stream, check_cancel
-                        )
+                    if measurement == RUN_ENVELOPE_PEAK_FRAGMENT:
+                        with gzip.GzipFile(
+                            fileobj=stream,
+                            mode="wb",
+                            compresslevel=6,
+                            mtime=0,
+                        ) as compressed:
+                            text_stream = io.TextIOWrapper(
+                                compressed,
+                                encoding="utf-8",
+                                newline="",
+                            )
+                            try:
+                                writer = csv.DictWriter(
+                                    text_stream,
+                                    fieldnames=headers,
+                                    lineterminator="\n",
+                                )
+                                writer.writeheader()
+                                for row in peak_rows or []:
+                                    _cancel(check_cancel)
+                                    writer.writerow(
+                                        {
+                                            column: "" if row[column] is None else row[column]
+                                            for column in headers
+                                        }
+                                    )
+                                text_stream.flush()
+                            finally:
+                                text_stream.detach()
+                    else:
+                        stream.write((",".join(headers) + "\n").encode("utf-8"))
+                        for fragment_path, _rows in source_fragments:
+                            _copy_dashboard_csv_fragment(
+                                fragment_path, stream, check_cancel
+                            )
 
             for temp_path, output_path, row_count in staged:
                 os.replace(temp_path, output_path)
@@ -2005,6 +2563,58 @@ def _write_dashboard_csv_outputs(
         finally:
             for temp_path, _output_path, _row_count in staged:
                 temp_path.unlink(missing_ok=True)
+        if peak_rows_unavailable or peak_output_preserved or invalidate_missing_run_envelope_peaks:
+            peak_path = output_dir / RUN_ENVELOPE_PEAK_FILENAME
+            had_existing_peak = peak_path.exists()
+            removed = _remove_managed_run_peak_output(project_root, scope.folder, log)
+            if had_existing_peak and removed is None:
+                _log(
+                    log,
+                    f"Could not invalidate prior generated run-envelope peaks: "
+                    f"{scope.folder} | {peak_path.name} remains in place.",
+                )
+            elif (
+                had_existing_peak
+                and not removed
+                and peak_path.exists()
+                and not peak_output_preserved
+            ):
+                _log(
+                    log,
+                    f"Existing run-envelope peak file preserved because current "
+                    f"ownership could not be verified: {scope.folder} | {peak_path.name}.",
+                )
+            if peak_rows_unavailable:
+                _log(
+                    log,
+                    f"Envelope dashboard peaks not generated for scope '{scope.folder}': "
+                    "no usable ranked LGp/LLp metrics remain. LGp.csv and LLp.csv "
+                    "were still written.",
+                )
+            if peak_output_preserved:
+                _log(
+                    log,
+                    f"Envelope dashboard peaks not written for scope '{scope.folder}': "
+                    f"{RUN_ENVELOPE_PEAK_FILENAME} already exists and is not an "
+                    "unchanged manifest-owned output. It was preserved; LGp.csv "
+                    "and LLp.csv were still written.",
+                )
+            if peak_status_by_scope is not None:
+                peak_status_by_scope[scope.folder] = (
+                    "cleanup_failed"
+                    if removed is None
+                    else (
+                        "preserved_unmanaged"
+                        if peak_path.exists() and not removed
+                        else (
+                            "no_eligible_peaks"
+                            if peak_rows_unavailable
+                            else "unsupported_grid"
+                        )
+                    )
+                )
+        elif include_run_envelope_peaks and peak_status_by_scope is not None:
+            peak_status_by_scope[scope.folder] = "written"
     return outputs
 
 

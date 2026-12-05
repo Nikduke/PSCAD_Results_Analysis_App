@@ -199,7 +199,7 @@ def edit_settings(window, initial_tab: str | None = None) -> None:
         "or selected voltages change."
     )
     envelope_dashboard_csv_check = QtWidgets.QCheckBox(
-        "Create LGp.csv and LLp.csv", build_project_group
+        "Create voltage-envelope dashboard files", build_project_group
     )
     envelope_dashboard_csv_check.setObjectName("envelopeDashboardCsvCheck")
     envelope_dashboard_csv_check.setChecked(
@@ -209,10 +209,12 @@ def edit_settings(window, initial_tab: str | None = None) -> None:
     )
     envelope_dashboard_csv_check.setEnabled(project_path is not None)
     envelope_dashboard_csv_check.setToolTip(
-        "Write per-scope envelope data to Dashboards/Envelope/<scope>/ during an envelope "
-        "build, including Run analysis. Use Dashboards update afterward to refresh any "
-        "dashboard workbooks found under Dashboards. Existing CSVs are left unchanged "
-        "when disabled."
+        "Write LGp.csv and LLp.csv representative curves plus "
+        "RunEnvelopePeaks.csv.gz run-resolved ranked peaks "
+        "to Dashboards/Envelope/<scope>/ during an envelope build, "
+        "including Run analysis. Use Dashboards update afterward to refresh any "
+        "dashboard workbooks found under Dashboards. Existing files are left unchanged "
+        "when disabled. Run-resolved peaks require the fixed 0.002 s envelope grid."
     )
     pni_case_mode_check = QtWidgets.QCheckBox(
         "PNI cases — combine subsystem projects", build_project_group

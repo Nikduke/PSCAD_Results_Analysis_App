@@ -101,14 +101,16 @@ def test_envelope_dashboard_csvs_group_by_case_and_bus_and_combine_voltages(
     from results_analysis_app.models import ScopeEntry
 
     def run_frame(case, run, bus, phase_a, phase_b):
-        return pd.DataFrame(
+        frame = pd.DataFrame(
             {
                 "Max_A": phase_a,
                 "Max_B": phase_b,
                 "MM_name": [bus, bus],
                 "Case": [f"{case}-{run}", f"{case}-{run}"],
-            }
+            },
+            index=pd.Index([0.0, 0.1], name="Time (s)"),
         )
+        return frame
 
     statistics = pd.DataFrame(
         [
@@ -156,7 +158,10 @@ def test_envelope_dashboard_csvs_group_by_case_and_bus_and_combine_voltages(
     )
 
     dashboard_folder = project / "Dashboards" / "Envelope" / "Full"
-    assert set(outputs) == {dashboard_folder / "LGp.csv", dashboard_folder / "LLp.csv"}
+    assert set(outputs) == {
+        dashboard_folder / "LGp.csv",
+        dashboard_folder / "LLp.csv",
+    }
     lg = pd.read_csv(dashboard_folder / "LGp.csv")
     assert list(lg.columns) == voltage_envelope.DASHBOARD_ENVELOPE_HEADERS
     assert len(lg) == 4
@@ -168,7 +173,6 @@ def test_envelope_dashboard_csvs_group_by_case_and_bus_and_combine_voltages(
     assert set(lg["Case"]) == {"C1", "C2"}
     assert set(lg.loc[lg["Case"] == "C2", "MM_name_all"]) == {"MM_161_B"}
     assert len(pd.read_csv(dashboard_folder / "LLp.csv")) == 4
-
     def cancel_write():
         raise RuntimeError("cancelled")
 
@@ -185,6 +189,900 @@ def test_envelope_dashboard_csvs_group_by_case_and_bus_and_combine_voltages(
     else:
         raise AssertionError("dashboard CSV writing should honor cancellation")
     assert not list(dashboard_folder.glob(".*.tmp"))
+
+
+def test_run_envelope_peak_companion_matches_dashboard_contract(tmp_path) -> None:
+    import csv
+    import gzip
+
+    import numpy as np
+    import pandas as pd
+
+    from results_analysis_app import voltage_envelope
+    from results_analysis_app.models import ScopeEntry
+    from pscad_plotter_app_v3.services.project_conventions import case_run_from_inf_path
+
+    def run_frame(case, run, mm_id, offset, count=11):
+        values = np.arange(count, dtype=float) + offset
+        return pd.DataFrame(
+            {
+                "Max_A": values,
+                "Max_B": values + 20.0,
+                "Max_C": np.full(len(values), np.nan),
+                "MM_name": [mm_id] * len(values),
+                "Case": [f"{case}-{run}"] * len(values),
+            },
+            index=pd.Index(np.arange(len(values)) * 0.002, name="Time (s)"),
+        )
+
+    fragments_dir = tmp_path / "fragments"
+    fragments_dir.mkdir()
+    pni_members = [
+        tmp_path
+        / "Case_folder"
+        / "PNI-Case"
+        / "HKW.if15_x86"
+        / "HKW_r00002.inf",
+        tmp_path
+        / "Case_folder"
+        / "PNI-Case"
+        / "STR_A.if15_x86"
+        / "STR_A_r00002.inf",
+    ]
+    pni_logical_keys = [
+        case_run_from_inf_path(path, pni_case_mode=True) for path in pni_members
+    ]
+    assert pni_logical_keys == [("PNI-Case", 2), ("PNI-Case", 2)]
+    fragments = voltage_envelope._write_dashboard_csv_fragments(
+        fragments_dir,
+        "66",
+        "Full",
+        [
+            # Ordinary layout: preserve a hyphenated case name and merge the
+            # two per-run phase sources using the native ranked-envelope rule.
+            ("LGp", run_frame("Grid-Case", 1, "MM_66_A", 0.16)),
+            ("LGp", run_frame("Grid-Case", 1, "MM_66_A", 10.16)),
+            ("LLp", run_frame("Grid-Case", 1, "MM_66_A", 100.16)),
+            ("LGp", run_frame("Grid-Case", 1, "MM_66_B", 200.16)),
+            ("LLp", run_frame("Grid-Case", 7, "MM_66_A", 300.16)),
+            # PNI subsystem members with the same logical Case/Run/MM produce
+            # one companion row.
+            ("LGp", run_frame(*pni_logical_keys[0], "MM_66_PNI", 400.16)),
+            ("LGp", run_frame(*pni_logical_keys[1], "MM_66_PNI", 410.16)),
+            ("LGp", run_frame("Grid-Case", 7, "MM_66_SHORT", 500.16, count=3)),
+            ("LLp", run_frame("Grid-Case", 7, "MM_66_UNRANKED", 600.16, count=2)),
+        ],
+        pd.DataFrame(
+            [{"Case": "Grid-Case", "Run#": 1, "Fault_type": "AG"}]
+        ),
+        0.002,
+        None,
+    )
+    peak_fragment = next(
+        fragment
+        for fragment in fragments
+        if fragment[1] == voltage_envelope.RUN_ENVELOPE_PEAK_FRAGMENT
+    )
+    assert peak_fragment[3] == 5
+
+    project = tmp_path / "Project"
+    outputs = voltage_envelope._write_dashboard_csv_outputs(
+        project,
+        [ScopeEntry.full()],
+        fragments,
+        None,
+        None,
+        include_run_envelope_peaks=True,
+    )
+    output_dir = project / "Dashboards" / "Envelope" / "Full"
+    peak_path = output_dir / voltage_envelope.RUN_ENVELOPE_PEAK_FILENAME
+    assert set(outputs) == {
+        output_dir / "LGp.csv",
+        output_dir / "LLp.csv",
+        peak_path,
+    }
+    with gzip.open(peak_path, "rt", encoding="utf-8", newline="") as stream:
+        assert next(csv.reader(stream)) == voltage_envelope.DASHBOARD_PEAK_HEADERS
+    peaks = pd.read_csv(peak_path)
+    assert list(peaks.columns) == voltage_envelope.DASHBOARD_PEAK_HEADERS
+    assert len(peaks) == 5
+    assert not peaks.duplicated(["Case", "Run", "MM_ID"]).any()
+
+    ordinary = peaks.set_index(["Case", "Run", "MM_ID"])
+    assert ordinary.loc[("Grid-Case", 1, "MM_66_A"), "Fault_type"] == "AG"
+    assert ordinary.loc[("Grid-Case", 1, "MM_66_A"), "LG_SFO_kV_peak"] == 38.2
+    assert ordinary.loc[("Grid-Case", 1, "MM_66_A"), "LG_TOV_kV_peak"] == 30.2
+    assert ordinary.loc[("Grid-Case", 1, "MM_66_A"), "LL_SFO_kV_peak"] == 128.2
+    assert ordinary.loc[("Grid-Case", 1, "MM_66_A"), "LL_TOV_kV_peak"] == 120.2
+    assert pd.isna(ordinary.loc[("Grid-Case", 1, "MM_66_B"), "LL_SFO_kV_peak"])
+    assert ordinary.loc[("Grid-Case", 1, "MM_66_B"), "Fault_type"] == "AG"
+    assert pd.isna(ordinary.loc[("Grid-Case", 7, "MM_66_A"), "LG_SFO_kV_peak"])
+    assert ordinary.loc[("Grid-Case", 7, "MM_66_A"), "LL_SFO_kV_peak"] == 328.2
+    assert ordinary.loc[("Grid-Case", 7, "MM_66_SHORT"), "LG_SFO_kV_peak"] == 520.2
+    assert pd.isna(ordinary.loc[("Grid-Case", 7, "MM_66_SHORT"), "LG_TOV_kV_peak"])
+    assert ordinary.loc[("PNI-Case", 2, "MM_66_PNI"), "LG_SFO_kV_peak"] == 438.2
+    assert pd.isna(ordinary.loc[("PNI-Case", 2, "MM_66_PNI"), "Fault_type"])
+    assert ("Grid-Case", 7, "MM_66_UNRANKED") not in ordinary.index
+
+    for source_dfs in (
+        [
+            run_frame(*pni_logical_keys[0], "MM_66_PNI", 400.16),
+            run_frame(*pni_logical_keys[1], "MM_66_PNI", 410.16),
+        ],
+        [run_frame("Grid-Case", 7, "MM_66_SHORT", 500.16, count=3)],
+        [run_frame("Grid-Case", 7, "MM_66_SHORT", 500.16, count=2)],
+    ):
+        reference = voltage_envelope._final_envelope(
+            source_dfs, pd.DataFrame(), 0.002
+        )
+        expected = tuple(
+            (
+                float(reference["Max_all"].iloc[rank])
+                if len(reference) > rank
+                and np.isfinite(reference["Max_all"].iloc[rank])
+                else None
+            )
+            for rank in (
+                voltage_envelope.RUN_ENVELOPE_PEAK_SFO_INDEX,
+                voltage_envelope.RUN_ENVELOPE_PEAK_TOV_INDEX,
+            )
+        )
+        assert voltage_envelope._dashboard_rank_peak_values(source_dfs) == expected
+
+
+def test_empty_run_peak_scope_keeps_base_outputs_and_records_skip(tmp_path) -> None:
+    import gzip
+
+    import numpy as np
+    import pandas as pd
+
+    from results_analysis_app import voltage_envelope
+    from results_analysis_app.models import ScopeEntry
+
+    project = tmp_path / "Project"
+    output_dir = project / "Dashboards" / "Envelope" / "Full"
+    output_dir.mkdir(parents=True)
+    old_lg = output_dir / "LGp.csv"
+    old_ll = output_dir / "LLp.csv"
+    old_peak = output_dir / voltage_envelope.RUN_ENVELOPE_PEAK_FILENAME
+    old_lg.write_text("old LGp", encoding="utf-8")
+    old_ll.write_text("old LLp", encoding="utf-8")
+    old_peak.write_bytes(gzip.compress(b"previous app output"))
+    voltage_envelope._write_envelope_manifest(
+        project,
+        "old-signature",
+        [old_lg, old_ll, old_peak],
+        return_outputs=[old_lg, old_ll],
+        artifacts={
+            "dashboard_csv_outputs": [
+                voltage_envelope._relative_project_path(project, path)
+                for path in (old_lg, old_ll, old_peak)
+            ],
+            "run_envelope_peaks_status_by_scope": {"Full": "written"},
+        },
+        calculation_outputs=[old_lg, old_ll, old_peak],
+    )
+
+    fragments_dir = tmp_path / "empty-fragments"
+    fragments_dir.mkdir()
+    fragments = voltage_envelope._write_dashboard_csv_fragments(
+        fragments_dir,
+        "66",
+        "Full",
+        [],
+        pd.DataFrame(),
+        0.002,
+        None,
+    )
+    messages: list[str] = []
+    outputs = voltage_envelope._write_dashboard_csv_outputs(
+        project,
+        [ScopeEntry.full()],
+        fragments,
+        messages.append,
+        None,
+        include_run_envelope_peaks=True,
+    )
+    assert set(outputs) == {old_lg, old_ll}
+    assert not old_peak.exists()
+    assert "no usable ranked LGp/LLp metrics" in " ".join(messages)
+    assert pd.read_csv(old_lg).empty
+    assert pd.read_csv(old_ll).empty
+
+    artifacts = {
+        "dashboard_csv_outputs": [
+            voltage_envelope._relative_project_path(project, path)
+            for path in outputs
+        ],
+        "run_envelope_peaks_status_by_scope": {"Full": "no_eligible_peaks"},
+    }
+    voltage_envelope._write_envelope_manifest(
+        project,
+        "empty-peak-signature",
+        outputs,
+        return_outputs=outputs,
+        artifacts=artifacts,
+        calculation_outputs=outputs,
+    )
+    assert voltage_envelope._envelope_manifest_matches(
+        project, "empty-peak-signature", validate_run_peak_output=True
+    ) == outputs
+
+    unmanaged_project = tmp_path / "Unmanaged"
+    unmanaged_dir = unmanaged_project / "Dashboards" / "Envelope" / "Full"
+    unmanaged_dir.mkdir(parents=True)
+    unmanaged_peak = unmanaged_dir / voltage_envelope.RUN_ENVELOPE_PEAK_FILENAME
+    unmanaged_bytes = gzip.compress(b"user supplied")
+    unmanaged_peak.write_bytes(unmanaged_bytes)
+    unmanaged_messages: list[str] = []
+    voltage_envelope._write_dashboard_csv_outputs(
+        unmanaged_project,
+        [ScopeEntry.full()],
+        fragments,
+        unmanaged_messages.append,
+        None,
+        include_run_envelope_peaks=True,
+    )
+    assert unmanaged_peak.read_bytes() == unmanaged_bytes
+    assert "ownership could not be verified" in " ".join(unmanaged_messages)
+
+    values = np.arange(11, dtype=float) + 30.0
+    frame = pd.DataFrame(
+        {
+            "Max_A": values,
+            "Max_B": values - 2.0,
+            "MM_name": ["MM_66_USER"] * len(values),
+            "Case": ["Grid-Case-1"] * len(values),
+        },
+        index=pd.Index(np.arange(len(values)) * 0.002, name="Time (s)"),
+    )
+    supported_fragments_dir = tmp_path / "supported-fragments"
+    supported_fragments_dir.mkdir()
+    supported_fragments = voltage_envelope._write_dashboard_csv_fragments(
+        supported_fragments_dir,
+        "66",
+        "Full",
+        [("LGp", frame), ("LLp", frame)],
+        pd.DataFrame(),
+        0.002,
+        None,
+    )
+    peak_status_by_scope: dict[str, str] = {}
+    supported_outputs = voltage_envelope._write_dashboard_csv_outputs(
+        unmanaged_project,
+        [ScopeEntry.full()],
+        supported_fragments,
+        unmanaged_messages.append,
+        None,
+        include_run_envelope_peaks=True,
+        peak_status_by_scope=peak_status_by_scope,
+    )
+    assert set(supported_outputs) == {
+        unmanaged_dir / "LGp.csv",
+        unmanaged_dir / "LLp.csv",
+    }
+    assert peak_status_by_scope == {"Full": "preserved_unmanaged"}
+    assert unmanaged_peak.read_bytes() == unmanaged_bytes
+    assert "is not an unchanged manifest-owned output" in " ".join(
+        unmanaged_messages
+    )
+
+    voltage_envelope._write_envelope_manifest(
+        unmanaged_project,
+        "unmanaged-collision",
+        supported_outputs,
+        return_outputs=supported_outputs,
+        artifacts={
+            "dashboard_csv_outputs": [
+                voltage_envelope._relative_project_path(unmanaged_project, path)
+                for path in supported_outputs
+            ],
+            "run_envelope_peaks_status_by_scope": peak_status_by_scope,
+        },
+        calculation_outputs=supported_outputs,
+    )
+    assert voltage_envelope._envelope_manifest_matches(
+        unmanaged_project,
+        "unmanaged-collision",
+        validate_run_peak_output=True,
+    ) == supported_outputs
+    unmanaged_peak.unlink()
+    assert voltage_envelope._envelope_manifest_matches(
+        unmanaged_project,
+        "unmanaged-collision",
+        validate_run_peak_output=True,
+    ) is None
+
+
+def test_dashboard_peak_manifest_tracks_mixed_scope_outputs(tmp_path) -> None:
+    import numpy as np
+    import pandas as pd
+
+    from results_analysis_app import voltage_envelope
+    from results_analysis_app.models import ScopeEntry
+
+    project = tmp_path / "Project"
+    full_scope = ScopeEntry.full()
+    empty_scope = ScopeEntry(name="Empty", mode="include", tokens=["missing"])
+    values = np.arange(11, dtype=float) + 40.0
+    frame = pd.DataFrame(
+        {
+            "Max_A": values,
+            "MM_name": ["MM_66_A"] * len(values),
+            "Case": ["Grid-Case-1"] * len(values),
+        },
+        index=pd.Index(np.arange(len(values)) * 0.002, name="Time (s)"),
+    )
+    fragments_dir = tmp_path / "fragments"
+    fragments_dir.mkdir()
+    fragments = voltage_envelope._write_dashboard_csv_fragments(
+        fragments_dir,
+        "66",
+        full_scope.folder,
+        [("LGp", frame), ("LLp", frame)],
+        pd.DataFrame(),
+        0.002,
+        None,
+    )
+    fragments.extend(
+        voltage_envelope._write_dashboard_csv_fragments(
+            fragments_dir,
+            "66-empty",
+            empty_scope.folder,
+            [],
+            pd.DataFrame(),
+            0.002,
+            None,
+        )
+    )
+    peak_status_by_scope: dict[str, str] = {}
+    outputs = voltage_envelope._write_dashboard_csv_outputs(
+        project,
+        [full_scope, empty_scope],
+        fragments,
+        None,
+        None,
+        include_run_envelope_peaks=True,
+        peak_status_by_scope=peak_status_by_scope,
+    )
+    assert peak_status_by_scope == {
+        full_scope.folder: "written",
+        empty_scope.folder: "no_eligible_peaks",
+    }
+    assert (
+        project
+        / "Dashboards"
+        / "Envelope"
+        / full_scope.folder
+        / voltage_envelope.RUN_ENVELOPE_PEAK_FILENAME
+    ).is_file()
+    assert not (
+        project
+        / "Dashboards"
+        / "Envelope"
+        / empty_scope.folder
+        / voltage_envelope.RUN_ENVELOPE_PEAK_FILENAME
+    ).exists()
+
+    artifacts = {
+        "dashboard_csv_outputs": [
+            voltage_envelope._relative_project_path(project, path)
+            for path in outputs
+        ],
+        "run_envelope_peaks_status_by_scope": peak_status_by_scope,
+    }
+    voltage_envelope._write_envelope_manifest(
+        project,
+        "mixed-scopes",
+        outputs,
+        return_outputs=outputs,
+        artifacts=artifacts,
+        calculation_outputs=outputs,
+    )
+    payload = voltage_envelope._envelope_manifest_payload(
+        project, "mixed-scopes", validate_run_peak_output=True
+    )
+    assert payload is not None
+    assert set(
+        voltage_envelope._envelope_manifest_matches(
+            project, "mixed-scopes", validate_run_peak_output=True
+        )
+        or []
+    ) == set(outputs)
+    assert voltage_envelope._refresh_cached_presentation(
+        project,
+        payload,
+        ["66"],
+        [full_scope, empty_scope],
+        {"x_max": None, "x_major": None},
+        None,
+        None,
+        False,
+        False,
+        None,
+        {"width": 5.0, "height": 3.0},
+        False,
+        True,
+        True,
+        None,
+        None,
+        "mixed-scopes",
+        "refreshed-presentation",
+    ) == []
+    refreshed = voltage_envelope._envelope_manifest_payload(
+        project, "mixed-scopes", validate_run_peak_output=True
+    )
+    assert refreshed is not None
+    assert (
+        refreshed["artifacts"]["run_envelope_peaks_status_by_scope"]
+        == peak_status_by_scope
+    )
+
+
+def test_replaced_manifest_owned_peak_is_preserved_for_supported_mixed_scopes(
+    tmp_path,
+) -> None:
+    import gzip
+
+    import numpy as np
+    import pandas as pd
+
+    from results_analysis_app import voltage_envelope
+    from results_analysis_app.models import ScopeEntry
+
+    project = tmp_path / "Project"
+    scopes = [
+        ScopeEntry.full(),
+        ScopeEntry(name="Selected", mode="include", tokens=["Grid-Case"]),
+    ]
+    fragments_dir = tmp_path / "fragments"
+
+    def make_fragments(offset):
+        fragments_dir.mkdir(exist_ok=True)
+        frame = pd.DataFrame(
+            {
+                "Max_A": np.arange(11, dtype=float) + offset,
+                "MM_name": ["MM_66_A"] * 11,
+                "Case": ["Grid-Case-1"] * 11,
+            },
+            index=pd.Index(np.arange(11) * 0.002, name="Time (s)"),
+        )
+        result = []
+        for index, scope in enumerate(scopes):
+            scope_fragments_dir = fragments_dir / str(index)
+            scope_fragments_dir.mkdir(parents=True, exist_ok=True)
+            result.extend(
+                voltage_envelope._write_dashboard_csv_fragments(
+                    scope_fragments_dir,
+                    "66",
+                    scope.folder,
+                    [("LGp", frame), ("LLp", frame)],
+                    pd.DataFrame(),
+                    0.002,
+                    None,
+                )
+            )
+        return result
+
+    def save_manifest(signature, outputs, statuses):
+        voltage_envelope._write_envelope_manifest(
+            project,
+            signature,
+            outputs,
+            return_outputs=outputs,
+            artifacts={
+                "dashboard_csv_outputs": [
+                    voltage_envelope._relative_project_path(project, path)
+                    for path in outputs
+                ],
+                "run_envelope_peaks_status_by_scope": statuses,
+            },
+            calculation_outputs=outputs,
+        )
+
+    initial_statuses: dict[str, str] = {}
+    initial_outputs = voltage_envelope._write_dashboard_csv_outputs(
+        project,
+        scopes,
+        make_fragments(40.0),
+        None,
+        None,
+        include_run_envelope_peaks=True,
+        peak_status_by_scope=initial_statuses,
+    )
+    assert initial_statuses == {scope.folder: "written" for scope in scopes}
+    save_manifest("before-user-replacement", initial_outputs, initial_statuses)
+
+    selected_peak = (
+        project
+        / "Dashboards"
+        / "Envelope"
+        / scopes[1].folder
+        / voltage_envelope.RUN_ENVELOPE_PEAK_FILENAME
+    )
+    original_record = voltage_envelope._managed_run_peak_output_record(
+        project, scopes[1].folder
+    )
+    assert original_record is not None
+    user_bytes = gzip.compress(b"user supplied replacement " * 40)
+    selected_peak.write_bytes(user_bytes)
+    assert voltage_envelope._file_manifest_entry(project, selected_peak) != original_record
+
+    messages: list[str] = []
+    refreshed_statuses: dict[str, str] = {}
+    refreshed_outputs = voltage_envelope._write_dashboard_csv_outputs(
+        project,
+        scopes,
+        make_fragments(140.0),
+        messages.append,
+        None,
+        include_run_envelope_peaks=True,
+        peak_status_by_scope=refreshed_statuses,
+    )
+    expected_selected_outputs = {
+        project / "Dashboards" / "Envelope" / scopes[1].folder / "LGp.csv",
+        project / "Dashboards" / "Envelope" / scopes[1].folder / "LLp.csv",
+    }
+    full_peak = (
+        project
+        / "Dashboards"
+        / "Envelope"
+        / scopes[0].folder
+        / voltage_envelope.RUN_ENVELOPE_PEAK_FILENAME
+    )
+    assert refreshed_statuses == {
+        scopes[0].folder: "written",
+        scopes[1].folder: "preserved_unmanaged",
+    }
+    assert expected_selected_outputs.issubset(set(refreshed_outputs))
+    assert full_peak in refreshed_outputs
+    assert pd.read_csv(full_peak).loc[0, "LG_SFO_kV_peak"] == 148.0
+    assert selected_peak.read_bytes() == user_bytes
+    assert voltage_envelope._managed_run_peak_output_record(project, scopes[1].folder) is None
+    assert "fingerprint no longer matches the manifest" in " ".join(messages)
+
+    save_manifest("after-user-replacement", refreshed_outputs, refreshed_statuses)
+    payload = voltage_envelope._envelope_manifest_payload(
+        project, "after-user-replacement", validate_run_peak_output=True
+    )
+    assert payload is not None
+    assert voltage_envelope._envelope_manifest_matches(
+        project, "after-user-replacement", validate_run_peak_output=True
+    ) is not None
+    assert voltage_envelope._refresh_cached_presentation(
+        project,
+        payload,
+        ["66"],
+        scopes,
+        {"x_max": None, "x_major": None},
+        None,
+        None,
+        False,
+        False,
+        None,
+        {"width": 5.0, "height": 3.0},
+        False,
+        True,
+        True,
+        None,
+        None,
+        "after-user-replacement",
+        "presentation-refresh",
+    ) == []
+
+
+def test_unsupported_grid_preserves_replaced_manifest_peak_and_base_outputs(
+    tmp_path,
+) -> None:
+    import gzip
+
+    import numpy as np
+    import pandas as pd
+
+    from results_analysis_app import voltage_envelope
+    from results_analysis_app.models import ScopeEntry
+
+    project = tmp_path / "Project"
+    scope = ScopeEntry.full()
+    output_dir = project / "Dashboards" / "Envelope" / scope.folder
+    frame = pd.DataFrame(
+        {
+            "Max_A": np.arange(11, dtype=float) + 20.0,
+            "MM_name": ["MM_66_A"] * 11,
+            "Case": ["Grid-Case-1"] * 11,
+        },
+        index=pd.Index(np.arange(11) * 0.002, name="Time (s)"),
+    )
+    fragments_dir = tmp_path / "fragments"
+    fragments_dir.mkdir()
+    supported_fragments = voltage_envelope._write_dashboard_csv_fragments(
+        fragments_dir,
+        "66",
+        scope.folder,
+        [("LGp", frame), ("LLp", frame)],
+        pd.DataFrame(),
+        0.002,
+        None,
+    )
+    initial_statuses: dict[str, str] = {}
+    initial_outputs = voltage_envelope._write_dashboard_csv_outputs(
+        project,
+        [scope],
+        supported_fragments,
+        None,
+        None,
+        include_run_envelope_peaks=True,
+        peak_status_by_scope=initial_statuses,
+    )
+    voltage_envelope._write_envelope_manifest(
+        project,
+        "before-unsupported-rebuild",
+        initial_outputs,
+        return_outputs=initial_outputs,
+        artifacts={
+            "dashboard_csv_outputs": [
+                voltage_envelope._relative_project_path(project, path)
+                for path in initial_outputs
+            ],
+            "run_envelope_peaks_status_by_scope": initial_statuses,
+        },
+        calculation_outputs=initial_outputs,
+    )
+
+    peak_path = output_dir / voltage_envelope.RUN_ENVELOPE_PEAK_FILENAME
+    user_bytes = gzip.compress(b"manual file retained on unsupported grid" * 30)
+    peak_path.write_bytes(user_bytes)
+    unsupported_fragments_dir = fragments_dir / "unsupported"
+    unsupported_fragments_dir.mkdir()
+    unsupported_fragments = voltage_envelope._write_dashboard_csv_fragments(
+        unsupported_fragments_dir,
+        "66",
+        scope.folder,
+        [("LGp", frame), ("LLp", frame)],
+        pd.DataFrame(),
+        0.003,
+        None,
+    )
+    messages: list[str] = []
+    statuses: dict[str, str] = {}
+    outputs = voltage_envelope._write_dashboard_csv_outputs(
+        project,
+        [scope],
+        unsupported_fragments,
+        messages.append,
+        None,
+        invalidate_missing_run_envelope_peaks=True,
+        peak_status_by_scope=statuses,
+    )
+    assert set(outputs) == {output_dir / "LGp.csv", output_dir / "LLp.csv"}
+    assert statuses == {scope.folder: "preserved_unmanaged"}
+    assert peak_path.read_bytes() == user_bytes
+    assert voltage_envelope._managed_run_peak_output_record(project, scope.folder) is None
+    assert "ownership could not be verified" in " ".join(messages)
+
+    voltage_envelope._write_envelope_manifest(
+        project,
+        "unsupported-after-user-replacement",
+        outputs,
+        return_outputs=outputs,
+        artifacts={
+            "dashboard_csv_outputs": [
+                voltage_envelope._relative_project_path(project, path)
+                for path in outputs
+            ],
+            "run_envelope_peaks_status_by_scope": statuses,
+        },
+        calculation_outputs=outputs,
+    )
+    payload = voltage_envelope._envelope_manifest_payload(
+        project,
+        "unsupported-after-user-replacement",
+        validate_run_peak_output=True,
+    )
+    assert payload is not None
+    assert voltage_envelope._refresh_cached_presentation(
+        project,
+        payload,
+        ["66"],
+        [scope],
+        {"x_max": None, "x_major": None},
+        None,
+        None,
+        False,
+        False,
+        None,
+        {"width": 5.0, "height": 3.0},
+        False,
+        True,
+        False,
+        None,
+        None,
+        "unsupported-after-user-replacement",
+        "unsupported-presentation-refresh",
+    ) == []
+
+
+def test_run_envelope_peaks_use_filtered_entries_and_skip_unsupported_grid(
+    tmp_path,
+) -> None:
+    import csv
+    import gzip
+
+    import numpy as np
+    import pandas as pd
+
+    from results_analysis_app import voltage_envelope
+    from results_analysis_app.exclusions import ExclusionMatcher, ExclusionRule
+    from results_analysis_app.models import ScopeEntry
+
+    def run_frame(mm_id):
+        values = np.arange(11, dtype=float) + 1.0
+        frame = pd.DataFrame(
+            {
+                "Max_A": values,
+                "MM_name": [mm_id] * len(values),
+                "Case": ["Grid-Case-5"] * len(values),
+            },
+            index=pd.Index(np.arange(len(values)) * 0.002, name="Time (s)"),
+        )
+        return frame
+
+    project = tmp_path / "Project"
+    inf_path = project / "Case_folder" / "Grid-Case" / "Grid-Case_r00005.inf"
+    inf_path.parent.mkdir(parents=True)
+    inf_path.write_text("descriptor", encoding="utf-8")
+    run_data = {
+        inf_path: (
+            [
+                ("LGp", run_frame("MM_66_A")),
+                ("LLp", run_frame("MM_66_A")),
+                ("LGp", run_frame("MM_66_B")),
+            ],
+            [],
+        )
+    }
+    filtered = voltage_envelope._filter_cached_run_data(
+        run_data,
+        "66",
+        ExclusionMatcher([ExclusionRule(bus="MM_66_B")]),
+        set(),
+    )
+    entries, _high_voltage, _sustained = voltage_envelope._entries_for_inf_paths(
+        [inf_path], filtered
+    )
+
+    fragments_dir = tmp_path / "fragments"
+    fragments_dir.mkdir()
+    fragments = voltage_envelope._write_dashboard_csv_fragments(
+        fragments_dir,
+        "66",
+        "Full",
+        entries,
+        pd.DataFrame(),
+        0.002,
+        None,
+    )
+    peak_fragment = next(
+        fragment
+        for fragment in fragments
+        if fragment[1] == voltage_envelope.RUN_ENVELOPE_PEAK_FRAGMENT
+    )
+    with peak_fragment[2].open("r", encoding="utf-8", newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [(row["Case"], row["Run"], row["MM_ID"]) for row in rows] == [
+        ("Grid-Case", "5", "MM_66_A")
+    ]
+
+    screened_run_data = {
+        inf_path: (
+            run_data[inf_path][0],
+            [{"MM_name": "MM_66_A", "Measurement": "LGp"}],
+        )
+    }
+    screened = voltage_envelope._filter_cached_run_data(
+        screened_run_data,
+        "66",
+        ExclusionMatcher(),
+        set(),
+    )
+    screened_entries, _high_voltage, _sustained = voltage_envelope._entries_for_inf_paths(
+        [inf_path], screened
+    )
+    screened_fragments = voltage_envelope._write_dashboard_csv_fragments(
+        fragments_dir,
+        "66",
+        "Full",
+        screened_entries,
+        pd.DataFrame(),
+        0.002,
+        None,
+    )
+    screened_peak_fragment = next(
+        fragment
+        for fragment in screened_fragments
+        if fragment[1] == voltage_envelope.RUN_ENVELOPE_PEAK_FRAGMENT
+    )
+    with screened_peak_fragment[2].open("r", encoding="utf-8", newline="") as stream:
+        screened_rows = list(csv.DictReader(stream))
+    assert [(row["Case"], row["Run"], row["MM_ID"]) for row in screened_rows] == [
+        ("Grid-Case", "5", "MM_66_B")
+    ]
+
+    unsupported_fragments_dir = tmp_path / "unsupported-fragments"
+    unsupported_fragments_dir.mkdir()
+    unsupported_fragments = voltage_envelope._write_dashboard_csv_fragments(
+        unsupported_fragments_dir,
+        "66",
+        "Full",
+        entries,
+        pd.DataFrame(),
+        0.003,
+        None,
+    )
+    assert all(
+        fragment[1] != voltage_envelope.RUN_ENVELOPE_PEAK_FRAGMENT
+        for fragment in unsupported_fragments
+    )
+
+    unmanaged_project = tmp_path / "Unmanaged"
+    unmanaged_dir = unmanaged_project / "Dashboards" / "Envelope" / "Full"
+    unmanaged_dir.mkdir(parents=True)
+    unmanaged_peak = unmanaged_dir / voltage_envelope.RUN_ENVELOPE_PEAK_FILENAME
+    unmanaged_bytes = gzip.compress(b"user supplied")
+    unmanaged_peak.write_bytes(unmanaged_bytes)
+    outputs = voltage_envelope._write_dashboard_csv_outputs(
+        unmanaged_project,
+        [ScopeEntry.full()],
+        unsupported_fragments,
+        None,
+        None,
+        invalidate_missing_run_envelope_peaks=True,
+    )
+    assert set(outputs) == {unmanaged_dir / "LGp.csv", unmanaged_dir / "LLp.csv"}
+    assert unmanaged_peak.read_bytes() == unmanaged_bytes
+
+    managed_project = tmp_path / "Managed"
+    managed_dir = managed_project / "Dashboards" / "Envelope" / "Full"
+    managed_dir.mkdir(parents=True)
+    managed_lg = managed_dir / "LGp.csv"
+    managed_ll = managed_dir / "LLp.csv"
+    managed_peak = managed_dir / voltage_envelope.RUN_ENVELOPE_PEAK_FILENAME
+    managed_lg.write_text("old LGp", encoding="utf-8")
+    managed_ll.write_text("old LLp", encoding="utf-8")
+    managed_peak.write_bytes(gzip.compress(b"old generated peaks"))
+    voltage_envelope._write_envelope_manifest(
+        managed_project,
+        "old-signature",
+        [managed_lg, managed_ll, managed_peak],
+        return_outputs=[managed_lg, managed_ll],
+        artifacts={
+            "dashboard_csv_outputs": [
+                voltage_envelope._relative_project_path(managed_project, path)
+                for path in (managed_lg, managed_ll, managed_peak)
+            ]
+        },
+        calculation_outputs=[managed_lg, managed_ll, managed_peak],
+    )
+    # A later scope-only manifest does not lose ownership of the older
+    # generated peak, and a disabled dashboard option does not stat the file.
+    voltage_envelope._write_envelope_manifest(
+        managed_project,
+        "other-scope-signature",
+        [],
+        return_outputs=[],
+        artifacts={"dashboard_csv_outputs": []},
+        calculation_outputs=[],
+    )
+    outputs = voltage_envelope._write_dashboard_csv_outputs(
+        managed_project,
+        [ScopeEntry.full()],
+        unsupported_fragments,
+        None,
+        None,
+        invalidate_missing_run_envelope_peaks=True,
+    )
+    assert set(outputs) == {managed_lg, managed_ll}
+    assert not managed_peak.exists()
 
 
 def test_refresh_dashboards_finds_nested_workbooks(tmp_path, monkeypatch) -> None:

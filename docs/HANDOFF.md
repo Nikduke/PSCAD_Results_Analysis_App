@@ -572,6 +572,7 @@ Voltage_envelope/
 Dashboards/Envelope/<scope>/
   LGp.csv                  # optional per-case/bus dashboard envelope data
   LLp.csv
+  RunEnvelopePeaks.csv.gz  # optional ranked metrics, when eligible data exist on the fixed 2 ms grid
 Plots/Plot_batch/
 Plots/Generated/<scope>/
 Reports/<scope>/
@@ -588,9 +589,11 @@ the dialog is accepted. Project-specific values are kept per project. In
 particular, heatmap set names/order/grouping/splitting/layout, Sustained SDPF
 limit overrides, the three Sustained SDPF representative-ranking checkboxes,
 chart X-axis overrides, voltage `Um` overrides, exclusions, the incremental
-run-data cache, and optional `LGp.csv`/`LLp.csv` generation belong to the active
+run-data cache, and optional dashboard CSV generation belong to the active
 project. The CSV option is off by default; when enabled it runs with the
-envelope build and preserves existing files when disabled. Shared settings include worker
+envelope build and preserves existing files when disabled. The run-peak
+companion uses rank indices 2/10 from the 2 ms per-run envelopes; other grids
+log a scope warning and skip that companion. Shared settings include worker
 mode, envelope build thresholds/timing, chart presentation and Y limits, event
 times, Sustained SDPF minimum duration, and resonance thresholds. Project
 frequency uses `Input_Data!B16` by default, with a project-specific **Auto from
